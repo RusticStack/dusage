@@ -1,8 +1,18 @@
 # Changelog
 
-## [Unreleased]
+## [0.6.0] - 2026-12-16
 
 ### Fixed
+
+- **`find` on a deep tree is several times faster.** The sorted streaming walk's read-ahead
+  starved after the first 64 queued directories (dropped siblings were never re-asked for, so
+  the merge thread read the rest itself), and each directory's ignore files were probed with
+  blind opens (23.4 CPU-seconds over the 68k directories of `C:\Windows`). Both fixed with
+  byte-identical output; see the 0.6.0 entries under Added for the surrounding work.
+- **macOS `--watch` over FSEvents leaked one reference per stream and reported a root-level
+  change as the bare root.** The stream context now hands the framework `Arc::as_ptr` (its
+  retain/release balance only its own references), and a root-level change is expanded to the
+  root's children, as the kqueue feed already did.
 
 - **`--watch` no longer spins when the change feed is unavailable.** Both fallback arms of
   `scan::watch` did a full rescan and printed it without sleeping, so a `--watch` whose journal
@@ -21,6 +31,16 @@
 
 ### Added
 
+- **`dusage tree`** prints the directory shape with both sizes per row, one record per
+  directory (87 MiB to 4 MiB on a 1M-entry tree against the first implementation).
+- **`dusage df`** reports mounted filesystems and their usage, per-volume, on every platform.
+- **macOS is a supported platform** (`src/mac/`): `readdir$INODE64`/`fstatat` enumeration,
+  `unlink`/`rmdir` deletion, a `getmntinfo`-backed guard, and `--watch` over FSEvents with the
+  kqueue feed as fallback and no 4096-directory ceiling. CI runs `macos-15-intel` and
+  `macos-15` (arm64) legs.
+- **Search flags:** `--glob-case-insensitive`, `--encoding` takes the WHATWG labels and decodes
+  the single-byte encodings, `--no-unicode` forces byte semantics, and `--hyperlink-format`
+  wraps printed paths in terminal hyperlinks.
 - **`dusage search --stats` breaks the scan down by directory.** Under the summary line, stderr
   lists the ten directories whose files took longest to scan (time, files, bytes, matches),
   slowest first, and one row for the rest. Without `--stats` nothing is timed.
