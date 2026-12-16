@@ -4,7 +4,7 @@
 //! belongs to. A worker accumulates one directory locally and merges it into the
 //! per-top aggregate under one lock, so there is no lock per entry.
 
-use crate::cli::default_threads;
+use crate::cli::default_walk_threads;
 use crate::model::{BigFile, ErrorCounts, ScanResult, Source, TopEntry, Totals};
 use crate::native::enumerate::{self, DirReader, Entry};
 use crate::native::watch::ChangeSource;
@@ -59,7 +59,7 @@ impl ScanOptions {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         ScanOptions {
             root: root.into(),
-            threads: default_threads(),
+            threads: default_walk_threads(),
             min_big: 1 << 30,
             top_n: 60,
             backend: Backend::Auto,

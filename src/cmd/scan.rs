@@ -1,7 +1,7 @@
 //! `dusage scan` and `dusage big`: the disk-usage report.
 
 use super::Fail;
-use crate::cli::{default_threads, parse_size, parse_threads, Args};
+use crate::cli::{default_walk_threads, parse_size, parse_threads, Args};
 use crate::model::ScanResult;
 use crate::report::{render_json, render_text, ReportOptions};
 use crate::scan::{scan, watch, Backend, ScanOptions};
@@ -18,7 +18,7 @@ USAGE:
 POSITIONAL (legacy, overridden by the matching option):
     root              directory to scan
     min_big           report files >= this size (bytes, or 300M / 1.5G / 512KiB; default 1G)
-    threads           worker threads (default: one per core, 4 to 8 on Windows, 4 to 16 on Linux)
+    threads           worker threads (default: two per core up to 32 on Windows, one per core up to 16 elsewhere)
     top_n             rows to print per section (default 60)
 
 OPTIONS:
@@ -153,7 +153,7 @@ pub fn run(raw: Vec<String>, mode: Mode) -> Result<(), Fail> {
         return Err("too many positional arguments".to_string().into());
     }
     let mut o = ScanOptions::new(root);
-    o.threads = default_threads();
+    o.threads = default_walk_threads();
     if mode == Mode::Big {
         o.min_big = 1 << 20;
         o.top_n = 20;

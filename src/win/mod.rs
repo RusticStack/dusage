@@ -9,8 +9,16 @@ pub mod sys;
 pub mod usn;
 pub mod watch;
 
-/// Ceiling for the default worker count. The thread sweep in docs/BENCHMARKS.md plateaus
-/// at eight on both a flat 1M-file tree and `C:\Windows`, and 24 or 32 threads are 6-13%
-/// slower on the directory-heavy real tree, so the default stops there whatever the core
-/// count: past the plateau the extra workers only add contention.
+/// Ceiling for the default worker count of `search` and `find`. Reading file contents
+/// gains nothing reliable past eight and is slower at 32.
 pub const MAX_WORKERS: usize = 8;
+
+/// Ceiling for a metadata walk. A warm cache plateaus early, but the first scan of a drive
+/// is made of small random reads and each worker keeps one in flight: on NVMe a cold
+/// 329k-directory tree takes 12.0 s with 8 workers and 5.0 s with 32, and a warm one is no
+/// slower.
+pub const WALK_WORKERS: usize = 32;
+
+/// Ceiling for deleting. NTFS serialises the metadata updates, so this levels off sooner
+/// than a walk: 16 beats 8 by 22-27% and 32 adds nothing.
+pub const DELETE_WORKERS: usize = 16;
