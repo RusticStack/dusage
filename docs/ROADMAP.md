@@ -261,6 +261,8 @@ record and the caveats. Re-run the harness rather than trusting this list if the
    Windows, so the default keeps the throughput and halves the workers; Linux keeps its
    inherited 4..16 clamp, which is unswept above 2 vCPUs rather than measured. The
    "4x cores" hypothesis is dead.
+   Revised 2026-12-16 with a cold cache: a walk now defaults to 32 workers and a delete to 16
+   (`native::WALK_WORKERS`, `DELETE_WORKERS`); `search` and `find` keep 8.
 3. **Protection effect. Measured in the elevated half of the harness.** `admin.ps1` runs the
    same scan and the same delete with real-time protection on and with the fixture root
    excluded, and removes the exclusion before it returns. Measurement only: nothing here

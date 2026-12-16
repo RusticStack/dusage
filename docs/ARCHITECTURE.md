@@ -419,6 +419,10 @@ pub fn parse_record(record: &[u8], index: u64) -> Result<Option<MftEntry>, Strin
 /// Read every in-use record of the volume's $MFT (FSCTL_GET_NTFS_VOLUME_DATA, $MFT runlist from record 0
 /// and its attribute list). Needs admin. Callback per entry; per-record parse errors are counted, not fatal.
 pub fn scan_volume(letter: char, f: &mut dyn FnMut(MftEntry)) -> std::io::Result<MftStats>;
+/// The same read, folded per worker: `Record` borrows its names from the record, so only the ones
+/// wanted are decoded. `scan --mft` uses this with `scan::mft_tree::Part`.
+pub fn fold_volume<S: Default + Send>(letter: char, each: &(dyn Fn(&mut S, &Record<'_>) + Sync))
+    -> std::io::Result<(Vec<S>, MftStats)>;
 pub struct MftStats { pub records: u64, pub in_use: u64, pub parse_errors: u64, pub approx_records: u64, pub elapsed: std::time::Duration }
 ```
 Every non-DOS `$FILE_NAME` is a hardlink. The first WIN32 name (else POSIX) is `name`/`parent`,
@@ -444,7 +448,7 @@ pub enum Backend { Auto /*default*/, ReadDir, Batched, Mft }
 pub struct ScanOptions { pub root: PathBuf, pub threads: usize, pub min_big: u64, pub top_n: usize,
                          pub backend: Backend, pub dedup_hardlinks: bool, pub streams: bool,
                          pub by_ext: bool, pub one_filesystem: bool }
-impl ScanOptions { pub fn new(root: impl Into<PathBuf>) -> Self; }  // defaults: 4x cores, 1 GiB, top 60, Auto
+impl ScanOptions { pub fn new(root: impl Into<PathBuf>) -> Self; }  // defaults: default_walk_threads(), 1 GiB, top 60, Auto
 pub fn scan(o: &ScanOptions) -> io::Result<ScanResult>;
 pub fn watch(o: &ScanOptions, interval: Duration,
              on_update: &mut dyn FnMut(&ScanResult, &str) -> bool) -> io::Result<()>;
@@ -611,14 +615,15 @@ byte offsets.
 Both are front ends over the same two surfaces every other command uses — the walk and
 `crate::native` — so neither adds a filesystem path of its own.
 
-**tree.** One deterministic depth-first walk through `native::enumerate::DirReader`, the
-same batched enumerator `du` uses, so each entry arrives with both its apparent and its
-allocated size from one syscall. The first pass prints nothing and keeps one `Dir`
-per directory: a name range into a shared byte arena, its subtree's two sizes, and `u32`
+**tree.** Two passes through `native::enumerate::DirReader`, the same batched enumerator
+`du` uses, so each entry arrives with both its apparent and its allocated size from one
+syscall. The first runs on `par_for_each`, prints nothing and keeps one `Dir` per directory: a name range into a shared byte arena, its subtree's two sizes, and `u32`
 links to its first child and next sibling. Files and links are added to their directory's
-totals and to the two column widths as they go by, and dropped. The second pass lists each
-directory again, rebuilds its file and link rows with the same filters, sorts that one
-directory's rows and prints them. Totals and widths must be known before the first row,
+totals and to the two column widths as they go by, and dropped; a child's record always
+follows its parent's, so one backwards pass then sums the subtrees. The second pass prints on
+one thread, depth first, and lists each directory again; `Ahead` has workers list them in
+that same order, at most 256 directories or 64k entries early. It rebuilds its file and link
+rows with the same filters, sorts that one directory's rows and prints them. Totals and widths must be known before the first row,
 which is what makes `--sort size` and right-aligned columns possible; the cost is a second
 listing of every directory that has a file or link row, where tree(1) streams in one.
 

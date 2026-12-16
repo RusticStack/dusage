@@ -692,7 +692,7 @@ per-directory cost: the same 1M entries enumerate at 3.8M/s when they sit in 100
 directories and at 41k/s under `C:\Windows`, where 264k entries arrive from 68k directory
 opens.
 
-**2. Thread sweep.** Both shapes plateau at eight workers, and past that the directory-heavy
+**2. Thread sweep (warm cache only; superseded by "Whole drives" below).** Both shapes plateau at eight workers, and past that the directory-heavy
 real tree gets slower: `scan-t*-Windows` runs 2448, 1518, 899, 752, 755, 795 and 850 ms at
 1, 2, 4, 8, 16, 24 and 32 threads. That is a latency ceiling rather than a CPU one — 24
 hardware threads are available and the eighth worker already reaches the wall — which is
@@ -765,6 +765,41 @@ rescanned without sleeping. With the feed open the same twelve changes print fou
 and the fallback now sleeps one interval between rescans. Nothing from the flood is in these
 tables, and the pre-fix count is kept only in `docs/ROADMAP.md` item 9 as the measurement that
 found the bug.
+
+### Whole drives, cold cache and the worker defaults (2026-12-16)
+
+Same desktop, Defender on, release builds of 0.6.0 and of the change, runs interleaved and
+other programs running. "Cold" is after an elevated purge of the system file cache and the
+standby list; every before/after pair agreed on files and directories, up to what changed on
+the live volumes between two runs.
+
+| Workload | Before | After |
+|---|---:|---:|
+| `scan`, cold, NVMe, 329k directories, 1.5M files | 12.1-21.2 s | 4.8-5.0 s |
+| `scan`, cold, NVMe, whole volume, 457k directories, 4.9M files | 15.9-29.3 s | 8.2-8.4 s |
+| `scan`, warm, 1000 directories of 1000 files | 140 ms, 250 ms user CPU | 82 ms, 94 ms user CPU |
+| `tree C:\Windows` (73k directories) | 19.6 s, 30 MB | 1.8 s, 45 MB |
+| `tree -L 1` over 1000 directories of 1000 files | 1104 ms, 5 MB | 79 ms, 13 MB |
+| `scan --mft`, 1.13M directories, 5.6M files | 12.6 s, 2802 MB | 7.3 s, 506 MB |
+| `scan --mft`, busy hard disk, 792k directories, 6.7M files (two runs) | 66-121 s, 2973 MB | 92-102 s, 282 MB |
+
+The sweeps behind the defaults:
+
+| Workload | 2 | 8 | 16 | 32 | 64 |
+|---|---:|---:|---:|---:|---:|
+| cold NVMe, 329k directories | | 11.9 s | 6.0 s | 5.0 s | 3.7 s |
+| cold NVMe, whole volume, 452k directories | | 65.6 s | | 26.0 s | |
+| cold NVMe, whole volume, 1.13M directories | | 115 s | | 63 s | |
+| warm NVMe, 329k directories | | 6.4 s | 3.7 s | 3.6 s | 4.2 s |
+| cold hard disk, 5200 directories | 106 s | 52 s | | 42 s | |
+| `fastdel`, 500 directories of 40 files | | 1038 ms | 812 ms | 836 ms | |
+| `fastdel`, 100 directories of 50 x 128 KiB | | 250 ms | 183 ms | 207 ms | |
+
+This replaces answer 2 above, which swept a warm cache only. 64 workers are faster still on a
+cold NVMe drive but slower on a warm one, so the walk stops at 32. The hard disk was serving
+other programs throughout: read its row as a direction, not a size. `--mft` now spends its
+time reading: raw reads of the table reach 1.6-2.0 GB/s on the faster drive whatever the chunk
+size, at 8 or 16 workers, and fall off at 32.
 
 ### Caveats for this section
 

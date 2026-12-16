@@ -1,5 +1,19 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **The first scan of an NVMe drive is about twice as fast on Windows.** `scan`, `big` and `du` now
+  default to two workers per core up to 32 (was 8), and `fastdel` to one per core up to 16.
+  The old ceiling came from warm-cache sweeps and held an NVMe drive to a queue depth of 8.
+  `--threads` still overrides it.
+- **`dusage tree` is about ten times faster on deep trees** (`C:\Windows`: 19.6 to 1.8 s), with
+  the same output, for 8 to 21 MB more peak memory in the trees measured.
+- **`--mft` uses a fifth of the memory or less, and is about 40% faster on NVMe** (2.8 GB to
+  0.5 GB on a volume of 5.6M files). On a hard disk the time is unchanged: the disk is the limit.
+- `scan` no longer decodes the names of files it only counts.
+
 ## [0.6.0] - 2026-12-16
 
 ### Fixed
