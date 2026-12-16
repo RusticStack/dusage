@@ -91,6 +91,11 @@ OPTIONS:
     -I                     the same as --binary-files without-match
     -d, --directories A    recurse (default) or skip: whether to descend into directories
         --iglob PATTERN    the same, matched without case
+        --glob-case-insensitive
+                           match every -g/--glob (and --include, --exclude,
+                           --exclude-dir) without case, as if each were an --iglob
+        --no-glob-case-insensitive
+                           the opposite, and the last one given wins
     -t, --type NAME        include files of a type: rust, python, js, ts, c, cpp, go, java,
                            ruby, markdown, json, toml, yaml, sh, html, css, xml, txt, log, lock
     -T, --type-not NAME    exclude a type; repeatable
@@ -142,7 +147,8 @@ A path of `-` is standard input, and with no paths a piped stdin is searched ins
                            stay on the starting filesystem
     --json                 machine-readable output
     --color[=WHEN]         WHEN is always, never or auto (default auto)
-    --stats                print a summary line on stderr
+    --stats                print a summary line on stderr, then what the scan cost per
+                           directory (the ten slowest and a line for the rest)
         --no-messages      do not report paths that could not be read
     -h, --help             this text (note: -h alone means --no-filename)
     -V, --version          print the version
@@ -196,8 +202,10 @@ a message naming the expression spelling (-F, -i, --name, --full-path, --size, -
 silently ignoring them would print what they did not ask for.
 
 find matches paths, not contents, so the flags that say how bytes are read (--pre,
---pre-glob, --binary-files, -I) and how a directory tree is descended (-d/--directories) are
-unknown options here, not silently ignored; `dusage search` is the front end that takes them.
+--pre-glob, --binary-files, -I) and how a directory argument is treated (--directories) are
+refused here, not silently ignored; `dusage search` is the front end that takes them. -d is
+not search's -d ACTION either: it starts an expression, as find's deprecated spelling of
+-depth.
 
 OPTIONS:
     -F, --fixed            match the pattern as a substring of the path
@@ -277,20 +285,18 @@ fn take_color_flag(raw: &mut Vec<String>) -> Option<String> {
     mode
 }
 
-/// `--heading` and `--no-heading` are one switch and the last spelling wins, which the
-/// shared parser cannot say: it keeps a set. Both are taken out here and read in order.
-fn take_heading(raw: &mut Vec<String>) -> Option<bool> {
+/// `--heading`/`--no-heading` and `--glob-case-insensitive`/`--no-glob-case-insensitive`
+/// are each one switch where the last spelling wins, which the shared parser cannot say:
+/// it keeps a set. Both spellings are taken out here and read in order.
+fn take_switch(raw: &mut Vec<String>, on: &str, off: &str) -> Option<bool> {
     let mut mode = None;
-    raw.retain(|t| match t.as_str() {
-        "--heading" => {
-            mode = Some(true);
+    raw.retain(|t| {
+        if t == on || t == off {
+            mode = Some(t == on);
             false
+        } else {
+            true
         }
-        "--no-heading" => {
-            mode = Some(false);
-            false
-        }
-        _ => true,
     });
     mode
 }
@@ -536,6 +542,8 @@ pub(super) const SEARCH_BOOL_FLAGS: &[&str] = &[
     "--no-ignore-parent",
     "--no-ignore-global",
     "--ignore-file-case-insensitive",
+    "--glob-case-insensitive",
+    "--no-glob-case-insensitive",
     "--no-ignore-files",
     "--follow",
     "-x",
@@ -854,7 +862,7 @@ fn take_dash_zero(raw: &mut Vec<String>) -> bool {
 /// that makes a pattern match a directory only, and `--iglob` is `--include` without case, an
 /// override like `-g`. Every front end reads them here, so the two `find` forms and `search`
 /// agree about which paths exist for them.
-fn walk_globs(a: &Args) -> (Vec<String>, Vec<String>) {
+fn walk_globs(a: &Args, icase: bool) -> (Vec<String>, Vec<String>) {
     let mut globs: Vec<String> = Vec::new();
     for g in ["-g", "--glob", "--include"] {
         globs.extend(a.values(g).iter().cloned());
@@ -865,7 +873,13 @@ fn walk_globs(a: &Args) -> (Vec<String>, Vec<String>) {
     for g in a.values("--exclude-dir") {
         globs.push(format!("!{g}/"));
     }
-    (globs, a.values("--iglob").to_vec())
+    let mut iglobs = a.values("--iglob").to_vec();
+    // `--glob-case-insensitive` reads every glob above as an `--iglob`, which is ripgrep's
+    // definition of it. The types (`-t`) are not globs the user wrote and keep their case.
+    if icase {
+        iglobs.splice(0..0, globs.drain(..));
+    }
+    (globs, iglobs)
 }
 
 /// The flags `dusage find` takes before its pattern or expression, and the ones that carry
@@ -933,7 +947,13 @@ pub(super) const FIND_BOOL_FLAGS: &[&str] = &[
 
 fn run_query(mut raw: Vec<String>, scope: Scope) -> Result<(), Fail> {
     let color_mode = take_color_flag(&mut raw);
-    let heading = take_heading(&mut raw);
+    let heading = take_switch(&mut raw, "--heading", "--no-heading");
+    let glob_icase = scope == Scope::Content
+        && take_switch(
+            &mut raw,
+            "--glob-case-insensitive",
+            "--no-glob-case-insensitive",
+        ) == Some(true);
     let dash_zero = take_dash_zero(&mut raw);
     let unrestricted = take_unrestricted(&mut raw);
     let found = if scope == Scope::Paths {
@@ -1098,7 +1118,7 @@ fn run_query(mut raw: Vec<String>, scope: Scope) -> Result<(), Fail> {
     }
 
     // `-t` and `--ext` only narrow the results; the glob filters come from `walk_globs`.
-    let (globs, iglobs) = walk_globs(&a);
+    let (globs, iglobs) = walk_globs(&a, glob_icase);
     let mut type_globs: Vec<String> = Vec::new();
     for t in a.values("-t").iter().chain(a.values("--type").iter()) {
         type_globs.extend(types.globs(t)?);
@@ -1301,6 +1321,7 @@ fn run_query(mut raw: Vec<String>, scope: Scope) -> Result<(), Fail> {
             o.count = a.flag("-c") || a.flag("--count");
             o.count_matches = a.flag("--count-matches");
             o.quiet = a.flag("-q") || a.flag("--quiet");
+            o.dir_stats = a.flag("--stats");
             o.text = a.flag("-a") || a.flag("--text");
             o.max_columns = unsigned("-M")?.or(unsigned("--max-columns")?).unwrap_or(0);
             if let Some(name) = a.value("--encoding") {
@@ -1601,6 +1622,9 @@ fn run_query(mut raw: Vec<String>, scope: Scope) -> Result<(), Fail> {
     }
     if stats {
         eprintln!("dusage: {}", report::stats_line(&report));
+        for line in report::stats_dirs(&report) {
+            eprintln!("dusage: {line}");
+        }
     }
     // A path that could not be read makes the whole run an error, whatever else matched:
     // exit 2 is grep's answer for "something went wrong", and sets it apart from "nothing
@@ -1806,7 +1830,7 @@ fn run_find_expression(
         roots,
     );
     o.scope = Scope::Paths;
-    let (globs, iglobs) = walk_globs(a);
+    let (globs, iglobs) = walk_globs(a, false);
     let mut type_globs: Vec<String> = Vec::new();
     for t in a.values("-t").iter().chain(a.values("--type").iter()) {
         type_globs.extend(types.globs(t)?);
