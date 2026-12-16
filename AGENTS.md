@@ -16,6 +16,7 @@ src/hyperlink.rs      --hyperlink-format: URL template, aliases, path encoding
 src/model.rs          shared types: Totals, TopEntry, BigFile, ErrorKind/ErrorCounts, Source, ScanResult
 src/report.rs         text / JSON rendering of ScanResult, SearchReport, path listings
 src/scan.rs           scan engine (readdir / batched / mft backends) and watch
+src/scan/mft_tree.rs  $MFT records to per-top totals, resolved upwards by record number
 src/prune.rs          prune engine: plan + execute, streaming --log, chunked deletes
 src/preset.rs         prune presets (built in + presets.conf)
 src/search.rs         search/find engine: tree walk, filters, streaming line scanner
@@ -133,10 +134,17 @@ enqueued via `push`. It stops when the queue is empty and nothing is active.
 
 - Directory mtime = last direct-child create/delete (not recursive).
 - `DirEntry::metadata()` on Windows is served from the cached find data: no
-  extra syscall. Measured 2026-11-21 (docs/BENCHMARKS.md, Windows section): the
-  walk is latency-bound and plateaus at eight workers on both a 1M-file tree and
-  `C:\Windows`, and 24 or 32 threads are 6-13% slower on the real tree, so the
-  default is one worker per core clamped to 4..8 (`native::MAX_WORKERS`).
+  extra syscall.
+- Worker defaults differ by what the workers wait for (docs/BENCHMARKS.md, "Whole drives").
+  A walk with a *warm* cache plateaus near eight; a *cold* one is small random reads, one
+  in flight per worker, and 32 is 2.4-2.5x faster than 8 on NVMe and about 1.2x on a hard
+  disk. So `native::WALK_WORKERS` is 32 (`scan`, `big`, `du`, `tree`),
+  `DELETE_WORKERS` 16 (NTFS serialises the updates) and `MAX_WORKERS` 8 (`search`, `find`).
+  Never tune these on a warm cache alone.
+- Reading a large file does not evict directory metadata: only the elevated standby-list
+  purge makes a walk cold.
+- Opening a directory (filter drivers included) is 75-80% of a warm walk. Opening by file id
+  or relative to the parent handle costs the same as opening by path.
 - Per-directory cost, not per-entry cost, is what a real volume pays: 1M entries
   in 1000 directories enumerate at 3.8M/s, `C:\Windows` (264k entries from 68k
   directories) at 41k/s.
