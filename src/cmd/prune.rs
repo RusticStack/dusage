@@ -24,7 +24,7 @@ OPTIONS:
     --age AGE       delete entries last modified more than AGE ago: 30s 15m 2h 7d 1w, or a
                     bare number of days; a negative number means no age filter. Required.
     --prefix a,b    only names starting with a prefix (case-sensitive); repeatable
-    --threads N     worker threads (default: one per core, 4 to 8 on Windows, 4 to 16 on Linux)
+    --threads N     worker threads (default: one per core, 4 to 16)
     --dry           print the plan, delete nothing
     --log FILE      append one line per candidate (DELETED/FAILED/DRY) plus a summary
     --limit N       rows listed by --dry (default 50)
@@ -150,7 +150,7 @@ pub fn run(raw: Vec<String>) -> Result<(), Fail> {
         .or(pos.get(skip + 1).map(String::as_str));
     let threads = match threads_s {
         Some(s) => cli::parse_threads(s)?,
-        None => cli::default_threads(),
+        None => cli::default_delete_threads(),
     };
     let list_limit = match a.value("--limit") {
         Some(s) => s

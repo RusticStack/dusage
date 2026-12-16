@@ -19,3 +19,7 @@ pub mod watch;
 /// on one platform is not evidence for another, and 16 is the value the core-count clamp
 /// needs to reach at all on a machine with more than four cores.
 pub const MAX_WORKERS: usize = 16;
+
+/// The walk and delete ceilings are the same until someone sweeps them on this platform.
+pub const WALK_WORKERS: usize = MAX_WORKERS;
+pub const DELETE_WORKERS: usize = MAX_WORKERS;

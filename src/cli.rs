@@ -294,6 +294,24 @@ pub fn default_threads() -> usize {
         .unwrap_or(8)
 }
 
+/// The default for a metadata walk (`scan`, `big`, `du`). Its workers wait on directory
+/// reads rather than compute, so on a platform whose ceiling was measured with a cold cache
+/// there are two per core: their number is the queue depth the drive sees.
+pub fn default_walk_threads() -> usize {
+    use crate::native::{MAX_WORKERS, WALK_WORKERS};
+    let per_core = if WALK_WORKERS > MAX_WORKERS { 2 } else { 1 };
+    std::thread::available_parallelism()
+        .map(|n| (n.get() * per_core).clamp(4, WALK_WORKERS))
+        .unwrap_or(8)
+}
+
+/// The default for `prune`/`fastdel`: one worker per core up to the platform's own ceiling.
+pub fn default_delete_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(4, crate::native::DELETE_WORKERS))
+        .unwrap_or(8)
+}
+
 /// Decimal units, e.g. `1.23 GB`.
 pub fn fmt_bytes(b: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -510,6 +528,10 @@ mod tests {
         let d = default_threads();
         assert!(d >= 4);
         assert!(d <= crate::native::MAX_WORKERS, "{d}");
+        let w = default_walk_threads();
+        assert!((d..=crate::native::WALK_WORKERS).contains(&w), "{w}");
+        let x = default_delete_threads();
+        assert!((d..=crate::native::DELETE_WORKERS).contains(&x), "{x}");
     }
 
     #[test]

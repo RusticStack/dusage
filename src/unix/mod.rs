@@ -14,3 +14,7 @@ pub mod watch;
 /// the 2-vCPU box docs/BENCHMARKS.md records, so this keeps the old behaviour rather than
 /// borrowing the Windows plateau, which was measured on a filter-driver-protected volume.
 pub const MAX_WORKERS: usize = 16;
+
+/// The walk and delete ceilings are the same until someone sweeps them on this platform.
+pub const WALK_WORKERS: usize = MAX_WORKERS;
+pub const DELETE_WORKERS: usize = MAX_WORKERS;
