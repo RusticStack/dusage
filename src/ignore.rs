@@ -222,15 +222,32 @@ impl IgnoreRules {
     /// The rules of one directory, in priority order: `.gitignore` first, then `.ignore`,
     /// which ranks above it because it exists to override the VCS rules.
     fn read_own(&self, dir: &Path, rules: &mut Vec<Glob>, anchored: Option<&str>) {
+        self.read_own_if(dir, rules, anchored, None);
+    }
+
+    /// [`read_own`](IgnoreRules::read_own) with the files to open decided by `present`, a
+    /// test over the names a listing of `dir` already showed. `None` keeps the blind
+    /// opens. Deciding from the listing costs no syscall per directory — on a tree of
+    /// 68k directories the probes for files that are not there dominated a `find` walk —
+    /// and the outcome is the same either way, because a name the listing shows is still
+    /// opened by its usual spelling and a failed open contributes no rules.
+    fn read_own_if(
+        &self,
+        dir: &Path,
+        rules: &mut Vec<Glob>,
+        anchored: Option<&str>,
+        present: Option<&dyn Fn(&str) -> bool>,
+    ) {
+        let wanted = |name: &str| present.is_none_or(|p| p(name));
         for (name, on) in [(".gitignore", self.vcs), (".ignore", self.dot)] {
-            if on {
+            if on && wanted(name) {
                 match anchored {
                     None => read_rules(&dir.join(name), rules),
                     Some(prefix) => read_rules_anchored(&dir.join(name), prefix, rules),
                 }
             }
         }
-        if self.vcs && dir.join(".git").is_dir() {
+        if self.vcs && present.map_or_else(|| dir.join(".git").is_dir(), |p| p(".git")) {
             let exclude = dir.join(".git/info/exclude");
             match anchored {
                 None => read_rules(&exclude, rules),
@@ -348,6 +365,27 @@ impl IgnoreRules {
 
     pub fn pop_to(&mut self, mark: usize) {
         self.layers.truncate(mark);
+    }
+
+    /// [`push_dir`](IgnoreRules::push_dir) for a directory whose listing is already in
+    /// hand: `present` answers, for each ignore filename, whether the listing held it
+    /// (see [`listed_name`]). Same layers, same mark, no probes for absent files.
+    pub fn push_dir_listed(
+        &mut self,
+        dir: &Path,
+        rel: &str,
+        present: &dyn Fn(&str) -> bool,
+    ) -> usize {
+        let mark = self.layers.len();
+        let mut rules = Vec::new();
+        self.read_own_if(dir, &mut rules, None, Some(present));
+        if !rules.is_empty() {
+            self.layers.push(Arc::new(Layer {
+                base: rel.trim_end_matches('/').to_string(),
+                rules,
+            }));
+        }
+        mark
     }
 
     /// Stack git's global excludes file, the lowest-priority layer there is. Read once per
@@ -546,6 +584,16 @@ fn builtin_hit(view: &PathView<'_>) -> bool {
         }
         hit
     })
+}
+
+/// Whether a name a directory listing showed is the file `want` names, for
+/// [`IgnoreRules::push_dir_listed`]. Case-insensitive because the open that follows uses
+/// the canonical spelling and a case-insensitive filesystem resolves it to the listed
+/// entry either way; on a case-sensitive one a differently-cased namesake only costs the
+/// open the blind probe would have paid, and its failure contributes no rules, exactly
+/// as the probe's did.
+pub fn listed_name(shown: &str, want: &str) -> bool {
+    shown == want || shown.eq_ignore_ascii_case(want)
 }
 
 /// Is `part` one of the skipped names? Dispatched on the first byte, so a component that
