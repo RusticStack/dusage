@@ -25,6 +25,8 @@
 //! that is not valid UTF-8 survives as bytes through `OsStr::from_bytes`. `WatchRoot` is on,
 //! so a root that is renamed or deleted arrives as `RootChanged` instead of as silence.
 
+use crate::mac::enumerate;
+use crate::model::ErrorCounts;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_long, c_ulong, c_void, CStr, CString};
 use std::io;
@@ -225,8 +227,8 @@ extern "C" fn retain_info(info: *const c_void) -> *const c_void {
 
 /// The context's release callback: the framework is done with its reference.
 extern "C" fn release_info(info: *const c_void) {
-    // SAFETY: balances the `Arc::into_raw` below or a `retain_info`, never both for one
-    // reference.
+    // SAFETY: balances one `retain_info`. The base reference is never handed over (see
+    // `open`), so this decrement can only spend references the framework itself took.
     unsafe { drop(Arc::from_raw(info as *const State)) };
 }
 
@@ -272,14 +274,18 @@ impl FsEvents {
         });
         let mut context = FSEventStreamContext {
             version: 0,
-            info: Arc::into_raw(state.clone()) as *mut c_void,
+            // Not `into_raw`: the framework retains at creation and releases at destroy,
+            // which balances only its own references. Handing over a strong reference on
+            // top of that leaves it leaked (the base reference stays with `FsEvents.state`
+            // below, which outlives the stream it is passed to).
+            info: Arc::as_ptr(&state) as *mut c_void,
             retain: Some(retain_info),
             release: Some(release_info),
             copy_description: None,
         };
         // SAFETY: the context is copied out into the stream by `FSEventStreamCreate`, so it
-        // only has to outlive this call; the pointers it carries are valid for the stream's
-        // whole life.
+        // only has to outlive this call; `info` stays live because `FsEvents` holds the
+        // `Arc` for the stream's whole life, and the fields drop after `Drop` releases it.
         let stream = unsafe {
             FSEventStreamCreate(
                 ptr::null(),
@@ -294,8 +300,8 @@ impl FsEvents {
         // SAFETY: `array` was created above and the stream holds what it needs from it.
         unsafe { CFRelease(array) };
         if stream.is_null() {
-            // SAFETY: the reference handed to `context` was never given to a stream.
-            unsafe { drop(Arc::from_raw(context.info as *const State)) };
+            // The framework never retained `info`, so there is nothing to balance: the
+            // local `state` simply drops with this frame.
             return None;
         }
 
@@ -337,11 +343,27 @@ impl FsEvents {
                     "fsevents reported a dropped or rolled-back event",
                 ));
             }
-            out.extend(
-                batch
-                    .iter()
-                    .filter_map(|p| map_onto(&self.root, p.as_path())),
-            );
+            for p in batch
+                .iter()
+                .filter_map(|p| map_onto(&self.root, p.as_path()))
+            {
+                if p == self.root {
+                    // A change in the root itself names no entry: report its children,
+                    // as the kqueue feed does, at the cost of one directory read. An empty
+                    // or unreadable root reports itself rather than nothing, so deleting
+                    // the last entry still reaches the scanner.
+                    let mut ents = Vec::new();
+                    let listed =
+                        enumerate::list(&self.root, &mut ents, &mut ErrorCounts::default()).is_ok();
+                    if listed && !ents.is_empty() {
+                        out.extend(ents.iter().map(|e| self.root.join(&e.name)));
+                    } else {
+                        out.push(p);
+                    }
+                } else {
+                    out.push(p);
+                }
+            }
             // Before the first event the caller's interval is the budget; after it, a quiet
             // window ends the burst.
             let wait = if out.is_empty() {
