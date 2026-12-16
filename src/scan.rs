@@ -195,7 +195,13 @@ fn count_file(o: &ScanOptions, dedup: Option<&Dedup>, acc: &mut TopData, dir: &P
 
 thread_local! {
     static READER: RefCell<DirReader> = RefCell::new(DirReader::new());
+    /// The worker's listing buffer, kept from one directory to the next.
+    static ENTRIES: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
 }
+
+/// A listing buffer that grew past this many entries is dropped rather than kept, so one
+/// huge directory does not pin its memory for the rest of the scan.
+const KEEP_ENTRIES: usize = 16 * 1024;
 
 fn list_dir(
     src: Source,
@@ -205,6 +211,22 @@ fn list_dir(
 ) -> io::Result<()> {
     match src {
         Source::Batched => READER.with(|r| r.borrow_mut().read(dir, out, errs)),
+        _ => enumerate::read_plain(dir, out, errs),
+    }
+}
+
+/// [`list_dir`] for a directory whose files are only counted: names [`count_file`] would not
+/// look at may come back empty.
+fn list_counted(
+    o: &ScanOptions,
+    src: Source,
+    dir: &Path,
+    out: &mut Vec<Entry>,
+    errs: &mut ErrorCounts,
+) -> io::Result<()> {
+    let named = |size: u64| o.by_ext || o.streams || size >= o.min_big;
+    match src {
+        Source::Batched => READER.with(|r| r.borrow_mut().read_sizes(dir, out, errs, &named)),
         _ => enumerate::read_plain(dir, out, errs),
     }
 }
@@ -268,8 +290,8 @@ fn root_dev(o: &ScanOptions) -> Option<u64> {
 fn walk(c: &Ctx, w: &Work, push: &dyn Fn(Work)) {
     let mut local = TopData::default();
     local.totals.dirs = 1;
-    let mut ents = Vec::new();
-    if let Err(e) = list_dir(c.src, &w.path, &mut ents, &mut local.errors) {
+    let mut ents = ENTRIES.take();
+    if let Err(e) = list_counted(c.o, c.src, &w.path, &mut ents, &mut local.errors) {
         local.errors.record(&e);
     }
     for e in &ents {
@@ -287,6 +309,10 @@ fn walk(c: &Ctx, w: &Work, push: &dyn Fn(Work)) {
             Kind::File => count_file(c.o, c.dedup.as_ref(), &mut local, &w.path, &file_info(e)),
             Kind::Reparse => local.skipped += 1,
         }
+    }
+    if ents.capacity() <= KEEP_ENTRIES {
+        ents.clear();
+        ENTRIES.set(ents);
     }
     let mut agg = c.agg.lock().unwrap_or_else(|e| e.into_inner());
     agg[w.top].absorb(local, c.o.top_n);

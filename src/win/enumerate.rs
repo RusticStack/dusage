@@ -325,8 +325,27 @@ fn rd<T: Copy>(buf: &[u8], off: usize) -> io::Result<T> {
     }
 }
 
-/// Parse a buffer of chained entries into `out`, skipping "." and "..".
-fn parse(buf: &[u8], l: &Layout, out: &mut Vec<Entry>) -> io::Result<()> {
+/// The name of one record. A pure-ASCII name (nearly every one) is already its own WTF-8
+/// encoding, so it is narrowed with one allocation; anything else takes the transcoder.
+fn name_of(raw: &[[u8; 2]]) -> OsString {
+    if raw.iter().all(|c| c[0] < 0x80 && c[1] == 0) {
+        let ascii: Vec<u8> = raw.iter().map(|c| c[0]).collect();
+        if let Ok(s) = String::from_utf8(ascii) {
+            return s.into();
+        }
+    }
+    let wide: Vec<u16> = raw.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    OsString::from_wide(&wide)
+}
+
+/// Parse a buffer of chained entries into `out`, skipping "." and "..". A record `named`
+/// turns down (it is handed the attributes and the size) gets an empty name.
+fn parse(
+    buf: &[u8],
+    l: &Layout,
+    out: &mut Vec<Entry>,
+    named: &dyn Fn(u32, u64) -> bool,
+) -> io::Result<()> {
     let mut off = 0usize;
     loop {
         let next: u32 = rd(buf, off + l.next)?;
@@ -347,14 +366,8 @@ fn parse(buf: &[u8], l: &Layout, out: &mut Vec<Entry>) -> io::Result<()> {
         if name_len == 0 {
             return Err(bad("directory entry with an empty file name"));
         }
-        let wide: Vec<u16> = buf[name_off..name_end]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        let dots = |n: usize| wide.len() == n && wide.iter().all(|&c| c == b'.' as u16);
-        if !(dots(1) || dots(2)) {
+        let raw = buf[name_off..name_end].as_chunks::<2>().0;
+        if !(raw.len() <= 2 && raw.iter().all(|c| *c == [b'.', 0])) {
             let reparse = attributes & sys::FILE_ATTRIBUTE_REPARSE_POINT != 0;
             let reparse_tag = if !reparse {
                 0
@@ -366,11 +379,16 @@ fn parse(buf: &[u8], l: &Layout, out: &mut Vec<Entry>) -> io::Result<()> {
             } else {
                 rd::<i64>(buf, off + l.id)? as u64 as u128
             };
+            let size = rd::<i64>(buf, off + l.eof)?.max(0) as u64;
             out.push(Entry {
-                name: OsString::from_wide(&wide),
+                name: if named(attributes, size) {
+                    name_of(raw)
+                } else {
+                    OsString::new()
+                },
                 attributes,
                 reparse_tag,
-                size: rd::<i64>(buf, off + l.eof)?.max(0) as u64,
+                size,
                 alloc: rd::<i64>(buf, off + l.alloc)?.max(0) as u64,
                 file_id,
                 last_write: rd::<i64>(buf, off + l.last_write)?.max(0) as u64,
@@ -425,7 +443,33 @@ impl DirReader {
         &mut self,
         dir: &Path,
         out: &mut Vec<Entry>,
+        errs: &mut ErrorCounts,
+    ) -> io::Result<()> {
+        self.read_where(dir, out, errs, &|_, _| true)
+    }
+
+    /// [`read`](Self::read) for a caller that only counts most files: `file_named` is asked
+    /// with each plain file's size whether its name is wanted, and the files it turns down
+    /// come back with an empty one. Directories and reparse points always carry theirs.
+    pub fn read_sizes(
+        &mut self,
+        dir: &Path,
+        out: &mut Vec<Entry>,
+        errs: &mut ErrorCounts,
+        file_named: &dyn Fn(u64) -> bool,
+    ) -> io::Result<()> {
+        const ALWAYS: u32 = sys::FILE_ATTRIBUTE_DIRECTORY | sys::FILE_ATTRIBUTE_REPARSE_POINT;
+        self.read_where(dir, out, errs, &|attributes, size| {
+            attributes & ALWAYS != 0 || file_named(size)
+        })
+    }
+
+    fn read_where(
+        &mut self,
+        dir: &Path,
+        out: &mut Vec<Entry>,
         _errs: &mut ErrorCounts,
+        named: &dyn Fn(u32, u64) -> bool,
     ) -> io::Result<()> {
         let h = sys::open(
             dir,
@@ -469,7 +513,7 @@ impl DirReader {
             first = false;
             // SAFETY: the Vec<u64> owns `len` initialised bytes; u8 has no alignment needs.
             let bytes = unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, len) };
-            parse(bytes, layout, out)?;
+            parse(bytes, layout, out, named)?;
         }
     }
 }
@@ -1061,6 +1105,57 @@ mod tests {
     use std::os::windows::ffi::OsStrExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn parse(buf: &[u8], l: &Layout, out: &mut Vec<Entry>) -> io::Result<()> {
+        super::parse(buf, l, out, &|_, _| true)
+    }
+
+    #[test]
+    fn name_of_matches_the_transcoder() {
+        let cases: [&[u16]; 7] = [
+            &[b'a' as u16],
+            &[0x7F, b'.' as u16],
+            &[0x80],
+            &[b'a' as u16, 0x0100],
+            &[0x00E9, b'x' as u16],
+            &[0xD83D, 0xDE00],
+            &[b'a' as u16, 0xD800],
+        ];
+        for w in cases {
+            let raw: Vec<[u8; 2]> = w.iter().map(|c| c.to_le_bytes()).collect();
+            assert_eq!(name_of(&raw), OsString::from_wide(w), "{w:04x?}");
+        }
+    }
+
+    #[test]
+    fn read_sizes_differs_from_read_only_in_unwanted_names() {
+        let dir = std::env::temp_dir().join(format!("dusage_sizes_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        for (n, len) in [
+            ("a", 1usize),
+            ("é.txt", 99),
+            ("big.bin", 100),
+            ("..x", 5000),
+        ] {
+            fs::write(dir.join(n), vec![0u8; len]).unwrap();
+        }
+        let (mut full, mut lean) = (Vec::new(), Vec::new());
+        let mut errs = ErrorCounts::default();
+        DirReader::new().read(&dir, &mut full, &mut errs).unwrap();
+        DirReader::new()
+            .read_sizes(&dir, &mut lean, &mut errs, &|size| size >= 100)
+            .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(full.len(), 5);
+        for e in &mut full {
+            assert!(!e.name.is_empty());
+            if !e.is_dir() && e.size < 100 {
+                e.name = OsString::new();
+            }
+        }
+        assert_eq!(full, lean);
+    }
 
     /// Fresh error sink for the `read` signature.
     fn sink() -> ErrorCounts {

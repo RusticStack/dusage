@@ -729,6 +729,18 @@ impl DirReader {
     ) -> io::Result<()> {
         read_with(dir, out, errs, true)
     }
+
+    /// [`read`](Self::read); the hint that only some files' names are wanted saves nothing
+    /// here, because the `stat` each entry needs goes by its name.
+    pub fn read_sizes(
+        &mut self,
+        dir: &Path,
+        out: &mut Vec<Entry>,
+        errs: &mut ErrorCounts,
+        _file_named: &dyn Fn(u64) -> bool,
+    ) -> io::Result<()> {
+        self.read(dir, out, errs)
+    }
 }
 
 impl Default for DirReader {
