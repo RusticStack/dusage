@@ -26,13 +26,13 @@ use std::collections::HashMap;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::enumerate::name_of;
 use super::sys;
 
 pub struct MftEntry {
@@ -51,6 +51,55 @@ pub struct MftEntry {
     pub approx: bool,
     /// Further hardlink names (parent reference, name) beyond `parent`/`name`.
     pub other_names: Vec<(u64, OsString)>,
+}
+
+/// One in-use file or directory as a worker meets it: what [`MftEntry`] holds, with the names
+/// still in the record, so a caller that needs few of them decodes few.
+pub struct Record<'a> {
+    pub index: u64,
+    pub seq: u64,
+    pub is_dir: bool,
+    pub size: u64,
+    pub alloc: u64,
+    pub reparse: bool,
+    pub approx: bool,
+    /// Every non-DOS name, the primary one first; never empty.
+    pub links: Vec<Link<'a>>,
+}
+
+/// One name of a file: the directory holding it and the UTF-16LE bytes of the name.
+#[derive(Clone, Copy)]
+pub struct Link<'a> {
+    /// Exactly as stored in `$FILE_NAME` (index | seq << 48).
+    pub parent: u64,
+    pub utf16: &'a [u8],
+}
+
+impl Link<'_> {
+    pub fn name(&self) -> OsString {
+        name_of(self.utf16.as_chunks::<2>().0)
+    }
+}
+
+impl Record<'_> {
+    fn to_entry(&self) -> MftEntry {
+        let first = &self.links[0];
+        MftEntry {
+            frn: (self.index & 0x0000_FFFF_FFFF_FFFF) | (self.seq << 48),
+            parent: first.parent,
+            name: first.name(),
+            is_dir: self.is_dir,
+            size: self.size,
+            alloc: self.alloc,
+            links: self.links.len().min(u16::MAX as usize) as u16,
+            reparse: self.reparse,
+            approx: self.approx,
+            other_names: self.links[1..]
+                .iter()
+                .map(|l| (l.parent, l.name()))
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -327,20 +376,20 @@ impl<'a> Iterator for AttrIter<'a> {
 /// attributes overflow its base record keeps an `$ATTRIBUTE_LIST` there and spills
 /// further attributes (extra hardlink names, the `$DATA` header) into extension
 /// records, which point back at the base through `base`.
-struct Parts {
+struct Parts<'a> {
     seq: u64,
     /// Base record index for an extension record, 0 for a base record.
     base: u64,
     is_dir: bool,
-    names: Vec<(u64, OsString, bool)>, // parent, name, is_win32
-    data: Option<(u64, u64)>,          // size, allocated
+    names: Vec<(Link<'a>, bool)>, // name, is_win32
+    data: Option<(u64, u64)>,     // size, allocated
     has_list: bool,
     reparse: bool,
 }
 
-impl Parts {
+impl<'a> Parts<'a> {
     /// Fold an extension record's attributes into its base record.
-    fn merge(&mut self, ext: Parts) {
+    fn merge(&mut self, ext: Parts<'a>) {
         self.names.extend(ext.names);
         if self.data.is_none() {
             self.data = ext.data;
@@ -349,7 +398,7 @@ impl Parts {
     }
 }
 
-fn parse_parts(record: &[u8]) -> Result<Option<Parts>, String> {
+fn parse_parts(record: &[u8]) -> Result<Option<Parts<'_>>, String> {
     if record.len() < 0x30 {
         return Err("record too small".into());
     }
@@ -384,11 +433,8 @@ fn parse_parts(record: &[u8]) -> Result<Option<Parts>, String> {
                 }
                 // Every non-DOS name is a separate hardlink (a WIN32 name's 8.3 alias
                 // is the DOS-only attribute skipped above).
-                let wide: Vec<u16> = (0..nlen)
-                    .map(|i| u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]))
-                    .collect();
                 let parent = u64_at(v, 0).ok_or("short $FILE_NAME")?;
-                p.names.push((parent, OsString::from_wide(&wide), ns != 0));
+                p.names.push((Link { parent, utf16: raw }, ns != 0));
             }
             ATTR_DATA if a.name_len == 0 && p.data.is_none() => {
                 if a.non_resident {
@@ -409,33 +455,29 @@ fn parse_parts(record: &[u8]) -> Result<Option<Parts>, String> {
     Ok(Some(p))
 }
 
-/// Turn a (merged) base record into an entry; `None` when it has no usable name.
-fn build_entry(mut p: Parts, index: u64) -> Option<MftEntry> {
+/// Finish a (merged) base record; `None` when it has no usable name.
+fn finish_record(mut p: Parts<'_>, index: u64) -> Option<Record<'_>> {
     // Primary name: the first WIN32 one, else the first POSIX one.
     let first = p
         .names
         .iter()
-        .position(|n| n.2)
+        .position(|n| n.1)
         .or((!p.names.is_empty()).then_some(0))?;
-    let links = p.names.len().min(u16::MAX as usize) as u16;
-    let (parent, name, _) = p.names.swap_remove(first);
-    let other_names = p.names.into_iter().map(|(pr, n, _)| (pr, n)).collect();
+    p.names.swap(0, first);
     let (size, alloc) = if p.is_dir {
         (0, 0)
     } else {
         p.data.unwrap_or((0, 0))
     };
-    Some(MftEntry {
-        frn: (index & 0x0000_FFFF_FFFF_FFFF) | (p.seq << 48),
-        parent,
-        name,
+    Some(Record {
+        index,
+        seq: p.seq,
         is_dir: p.is_dir,
         size,
         alloc,
-        links,
         reparse: p.reparse,
         approx: p.has_list && !p.is_dir && p.data.is_none(),
-        other_names,
+        links: p.names.into_iter().map(|n| n.0).collect(),
     })
 }
 
@@ -449,7 +491,7 @@ pub fn parse_record(record: &[u8], index: u64) -> Result<Option<MftEntry>, Strin
     if p.base != 0 {
         return Ok(None);
     }
-    Ok(build_entry(p, index))
+    Ok(finish_record(p, index).map(|r| r.to_entry()))
 }
 
 // ---- volume scan --------------------------------------------------------
@@ -658,73 +700,91 @@ fn read_non_resident(f: &File, a: &Attr<'_>, bpc: u64) -> io::Result<Vec<u8>> {
     Ok(v)
 }
 
-/// Per-worker parse state; workers' results are folded together with `absorb`.
+/// Per-worker parse state around the caller's accumulator `S`; `finish` joins the workers'.
 #[derive(Default)]
-struct Scanner {
+struct Scanner<S> {
     stats: MftStats,
-    out: Vec<MftEntry>,
-    /// Base records with an `$ATTRIBUTE_LIST`, held until every extension is read.
-    held: HashMap<u64, Parts>,
+    out: S,
+    /// Base records with an `$ATTRIBUTE_LIST`, kept whole until every extension is read.
+    held: Vec<(u64, Vec<u8>)>,
     /// Extension records by base index (an extension may precede its base).
-    exts: HashMap<u64, Vec<Parts>>,
+    exts: HashMap<u64, Vec<Vec<u8>>>,
 }
 
-impl Scanner {
+/// What a worker does with each record it finishes.
+type Each<'a, S> = &'a (dyn Fn(&mut S, &Record<'_>) + Sync);
+
+impl<S> Scanner<S> {
     /// Parse one raw record in place (the fixup rewrites it).
-    fn process(&mut self, rec: &mut [u8], index: u64) {
+    fn process(&mut self, rec: &mut [u8], index: u64, each: Each<'_, S>) {
         self.stats.records += 1;
         if rec[..4] == [0, 0, 0, 0] {
             return; // never-used slot
         }
         match apply_fixup(rec, FIXUP_STRIDE).and_then(|_| parse_parts(rec)) {
-            Ok(Some(p)) if p.base != 0 => self.exts.entry(p.base).or_default().push(p),
-            Ok(Some(p)) if p.has_list => {
-                self.held.insert(index, p);
+            Ok(Some(p)) if p.base != 0 => {
+                self.exts.entry(p.base).or_default().push(rec.to_vec());
             }
-            Ok(Some(p)) => self.emit(p, index),
+            Ok(Some(p)) if p.has_list => self.held.push((index, rec.to_vec())),
+            Ok(Some(p)) => self.emit(p, index, each),
             Ok(None) => {}
             Err(_) => self.stats.parse_errors += 1,
         }
     }
 
-    fn emit(&mut self, p: Parts, index: u64) {
-        if let Some(e) = build_entry(p, index) {
+    fn emit(&mut self, p: Parts<'_>, index: u64, each: Each<'_, S>) {
+        if let Some(r) = finish_record(p, index) {
             self.stats.in_use += 1;
-            if e.approx {
+            if r.approx {
                 self.stats.approx_records += 1;
             }
-            self.out.push(e);
+            each(&mut self.out, &r);
         }
     }
 
-    fn absorb(&mut self, o: Scanner) {
-        self.stats.records += o.stats.records;
-        self.stats.in_use += o.stats.in_use;
-        self.stats.parse_errors += o.stats.parse_errors;
-        self.stats.approx_records += o.stats.approx_records;
-        if self.out.is_empty() {
-            self.out = o.out;
-        } else {
-            self.out.extend(o.out);
-        }
-        self.held.extend(o.held);
-        for (k, v) in o.exts {
-            self.exts.entry(k).or_default().extend(v);
-        }
-    }
-
-    /// Merge held base records with their extension records and emit them.
-    /// Extensions whose base is not in use are orphans and are dropped.
-    fn finish(&mut self) {
-        let mut held: Vec<(u64, Parts)> = std::mem::take(&mut self.held).into_iter().collect();
-        held.sort_unstable_by_key(|(i, _)| *i);
-        for (index, mut p) in held {
-            for ext in self.exts.remove(&index).unwrap_or_default() {
-                p.merge(ext);
+    /// Join the workers: merge held base records with their extension records and emit them
+    /// into the first accumulator. Extensions whose base is not in use are orphans and are
+    /// dropped.
+    fn finish(workers: Vec<Scanner<S>>, each: Each<'_, S>) -> (Vec<S>, MftStats) {
+        let mut stats = MftStats::default();
+        let mut held = Vec::new();
+        let mut exts: HashMap<u64, Vec<Vec<u8>>> = HashMap::new();
+        let mut outs = Vec::with_capacity(workers.len());
+        for w in workers {
+            stats.records += w.stats.records;
+            stats.in_use += w.stats.in_use;
+            stats.parse_errors += w.stats.parse_errors;
+            stats.approx_records += w.stats.approx_records;
+            held.extend(w.held);
+            for (k, v) in w.exts {
+                exts.entry(k).or_default().extend(v);
             }
-            self.emit(p, index);
+            outs.push(w.out);
         }
-        self.exts.clear();
+        let Some(out) = outs.pop() else {
+            return (outs, stats);
+        };
+        let mut last = Scanner {
+            stats,
+            out,
+            held: Vec::new(),
+            exts: HashMap::new(),
+        };
+        held.sort_unstable_by_key(|(i, _)| *i);
+        for (index, rec) in &held {
+            // Both were parsed once already, so neither can fail here.
+            let Ok(Some(mut p)) = parse_parts(rec) else {
+                continue;
+            };
+            for ext in exts.get(index).into_iter().flatten() {
+                if let Ok(Some(e)) = parse_parts(ext) {
+                    p.merge(e);
+                }
+            }
+            last.emit(p, *index, each);
+        }
+        outs.push(last.out);
+        (outs, last.stats)
     }
 }
 
@@ -774,6 +834,17 @@ fn read_jobs(runs: &[(i64, u64)], bpc: u64, data_size: u64, rec_size: u64) -> Ve
 /// Read every in-use record of the volume's `$MFT`. Needs admin. Per-record
 /// parse errors are counted in the stats, I/O errors abort.
 pub fn scan_volume(letter: char, f: &mut dyn FnMut(MftEntry)) -> io::Result<MftStats> {
+    let (outs, stats) = fold_volume(letter, &|v: &mut Vec<MftEntry>, r| v.push(r.to_entry()))?;
+    outs.into_iter().flatten().for_each(f);
+    Ok(stats)
+}
+
+/// [`scan_volume`] without the detour through one list: every worker folds the records it
+/// parses into an accumulator of its own, and the accumulators come back unordered.
+pub fn fold_volume<S: Default + Send>(
+    letter: char,
+    each: &(dyn Fn(&mut S, &Record<'_>) + Sync),
+) -> io::Result<(Vec<S>, MftStats)> {
     if !letter.is_ascii_alphabetic() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -844,7 +915,7 @@ pub fn scan_volume(letter: char, f: &mut dyn FnMut(MftEntry)) -> io::Result<MftS
         files.push(File::from(open()?));
     }
     let (jobs, runs, next, stop, failed) = (&jobs, &runs, &next, &stop, &failed);
-    let done: Vec<Scanner> = std::thread::scope(|s| {
+    let done: Vec<Scanner<S>> = std::thread::scope(|s| {
         let handles: Vec<_> = files
             .into_iter()
             .map(|file| {
@@ -871,7 +942,7 @@ pub fn scan_volume(letter: char, f: &mut dyn FnMut(MftEntry)) -> io::Result<MftS
                         }
                         let first = off / rec_size;
                         for (i, rec) in buf.chunks_exact_mut(rs).enumerate() {
-                            sc.process(rec, first + i as u64);
+                            sc.process(rec, first + i as u64, each);
                         }
                     }
                     sc
@@ -886,16 +957,9 @@ pub fn scan_volume(letter: char, f: &mut dyn FnMut(MftEntry)) -> io::Result<MftS
     if let Some(e) = failed.lock().unwrap_or_else(|p| p.into_inner()).take() {
         return Err(e);
     }
-    let mut sc = Scanner::default();
-    for w in done {
-        sc.absorb(w);
-    }
-    sc.finish();
-    sc.stats.elapsed = start.elapsed();
-    for e in std::mem::take(&mut sc.out) {
-        f(e);
-    }
-    Ok(sc.stats)
+    let (outs, mut stats) = Scanner::finish(done, each);
+    stats.elapsed = start.elapsed();
+    Ok((outs, stats))
 }
 
 #[cfg(test)]
@@ -1327,20 +1391,19 @@ mod tests {
             ],
         );
         let lone = build(FLAG_IN_USE, 1, 0, &[file_name(100, "c", 1)]);
-        // Base and extension land in different workers; absorb joins them.
+        // Base and extension land in different workers; finish joins them.
+        let each = |v: &mut Vec<MftEntry>, r: &Record| v.push(r.to_entry());
         let (mut w1, mut w2) = (Scanner::default(), Scanner::default());
-        w1.process(&mut ext.clone(), 11);
-        w2.process(&mut base.clone(), 10);
-        w2.process(&mut lone.clone(), 12);
+        w1.process(&mut ext.clone(), 11, &each);
+        w2.process(&mut base.clone(), 10, &each);
+        w2.process(&mut lone.clone(), 12, &each);
         w1.process(
             &mut build(FLAG_IN_USE, 1, 77, &[file_name(1, "orphan", 1)]),
             13,
+            &each,
         );
-        let mut sc = Scanner::default();
-        sc.absorb(w1);
-        sc.absorb(w2);
-        sc.finish();
-        let (stats, got) = (sc.stats, sc.out);
+        let (outs, stats) = Scanner::finish(vec![w1, w2], &each);
+        let got: Vec<MftEntry> = outs.into_iter().flatten().collect();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].name.to_str().unwrap(), "c");
         assert!(!got[0].approx); // no list, no $DATA: an empty file, not approximate
