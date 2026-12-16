@@ -267,3 +267,52 @@ fn number_after(s: &str, key: &str) -> u64 {
         .parse()
         .unwrap_or_else(|_| panic!("no number after {key}"))
 }
+
+/// More directories than the print pass reads ahead, with ignore files at two depths: the
+/// listing must match one derived from what was written, in both orders, on every run.
+#[test]
+fn a_tree_wider_than_the_read_ahead_prints_in_order() {
+    let base = std::env::temp_dir().join(format!("dusage_tree_wide_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let mut by_name = Vec::new();
+    let mut by_size: Vec<usize> = Vec::new();
+    for d in 0..600usize {
+        let name = format!("d{d:03}");
+        let dir = base.join(&name);
+        fs::create_dir_all(dir.join("in")).unwrap();
+        // Apparent sizes differ per directory; the allocated ones are whole clusters.
+        let clusters = d % 7 + 1;
+        fs::write(dir.join("in/keep.bin"), vec![0u8; clusters * 65536]).unwrap();
+        fs::write(dir.join("in/drop.log"), b"ignored").unwrap();
+        fs::write(dir.join("z.txt"), b"z").unwrap();
+        let mut rows = vec![name, "in".into(), "keep.bin".into()];
+        if d % 2 == 0 {
+            fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+        } else {
+            rows.insert(2, "drop.log".into());
+        }
+        rows.push("z.txt".into());
+        by_name.extend(rows);
+        by_size.push(clusters);
+    }
+    by_size.sort_by_key(|&c| std::cmp::Reverse(c));
+    let root = base.to_str().unwrap();
+    let names = |args: &[&str]| -> Vec<String> {
+        stdout(&dusage(args))
+            .lines()
+            .filter(|l| l.contains("── "))
+            .map(|l| l.rsplit("]  ").next().unwrap().to_string())
+            .collect()
+    };
+    for _ in 0..3 {
+        assert_eq!(names(&[root]), by_name);
+    }
+    // The big file decides the order; the small ones only break ties within one size.
+    let tops: Vec<usize> = names(&[root, "--sort", "size"])
+        .iter()
+        .filter(|n| n.starts_with('d') && n.len() == 4)
+        .map(|n| n[1..].parse::<usize>().unwrap() % 7 + 1)
+        .collect();
+    let _ = fs::remove_dir_all(&base);
+    assert_eq!(tops, by_size);
+}
