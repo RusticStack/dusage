@@ -114,6 +114,8 @@ OPTIONS:
                            (windows-1252, cp1251, iso-8859-15, koi8-r, ibm866, ...);
                            its multi-byte encodings (gbk, big5, shift_jis, euc-kr,
                            ...) are named in the error and not decoded
+    --no-unicode           match bytes, not characters: '.', \\w, \\d, \\s, \\b, -w and -i
+                           are ASCII-only, also on a non-ASCII line (not with -P)
     --crlf                 read \r\n as the line terminator: '$' matches before the \r
                            and the \r is not printed (already the behaviour here)
     --files                with no pattern, list the files a search would read
@@ -584,6 +586,7 @@ pub(super) const SEARCH_BOOL_FLAGS: &[&str] = &[
     "--max-columns-preview",
     "--no-heading",
     "--crlf",
+    "--no-unicode",
     "--binary",
     "--line-buffered",
     "--block-buffered",
@@ -1169,12 +1172,13 @@ fn run_query(mut raw: Vec<String>, scope: Scope) -> Result<(), Fail> {
         }
     };
     let mut o = SearchOptions::new(
-        Pattern::with_engine(
+        Pattern::with_options(
             &pattern_text,
             scope == Scope::Paths || fixed,
             ignore_case,
             a.flag("-w") || a.flag("--word-regexp"),
             pcre,
+            scope == Scope::Content && a.flag("--no-unicode"),
         )?,
         roots,
     );
