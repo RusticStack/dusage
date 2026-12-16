@@ -2,7 +2,7 @@
 
 **Origin.** This began as a research report written from `src/lib.rs`, `src/bin/dusage.rs` and `src/bin/fastdel.rs` before any change (four research lanes plus skeptic verdicts; refuted items dropped or corrected, unconfirmed items marked unverified). The "Problem" and "Fix" text below describes the original code and is kept as written; the status line under each item says what was built. Gains stay unmeasured unless stated: no benchmark has been run on the implementation.
 
-**Status (branch `improve/roadmap`, after wave 3).** Items 1-8 are done, 9 and 10 are partially done (implemented, not validated on a real volume), 11 is open. The benchmark questions in section 4 are answered on a real Windows volume (2026-11-21);
+**Status (items 1-11, on `main`).** Items 1-10 are done, 9 and 10 validated on real volumes in an elevated shell; 11 is open. The benchmark questions in section 4 are answered on a real Windows volume (2026-11-21);
 the elevated half of that run and the Linux sweeps are named where they are still owed.
 
 **Status 0.5.0 (search).** `dusage` is a search tool as well: `search` (contents,
@@ -50,7 +50,7 @@ explanation. Numbers measured on this machine are in the last section.
 | 8 | Opt-in named-stream (ADS) accounting | Done: `--streams`, `enumerate::named_stream_bytes` | Accuracy for ADS-heavy trees | No | S-M | Low |
 | 9 | USN change journal for incremental `--watch` | Done: `win::usn` + `scan::watch`, validated on a real journal (elevated, 2026-11-21); the unelevated fallback was an unpaced rescan loop and is fixed | Incremental rescans; 4 update lines for 12 changes, totals equal to a full scan | Yes (measured) | L | Medium |
 | 10 | Elevated whole-volume fast path (USN enum plus MFT parsing) | Done: `win::mft` + `--mft`, validated against the batched backend on two real volumes | Whole-drive scan 6.2x faster (10.6 s vs 65.8 s) | Yes (measured) | L | High |
-| 11 | Dev Drive guidance for scratch trees (docs only) | Open: docs only, not written | Unmeasured | Setup only | S | None |
+| 11 | Dev Drive guidance for scratch trees (docs only) | Done: `docs/DEV_DRIVE.md`; nothing run on a Dev Drive or ReFS volume | Unmeasured | Setup only | S | None |
 
 ### 1. Skip reparse-point directories on the raw attribute (dusage and fastdel)
 
@@ -213,7 +213,7 @@ it: `bench/windows/admin.ps1` section 3, `bench/windows/usn_probe.py`, rows in
 
 ### 11. Dev Drive guidance for scratch trees (documentation only)
 
-**Status: Open.** Documentation only; nothing written yet.
+**Status: Done (documentation).** Written as `docs/DEV_DRIVE.md`: the requirements below, what each command does on such a volume as read from the code, and what is still unknown. No command has been run on a Dev Drive or a ReFS volume; the ReFS rows of `bench/windows/admin.ps1` are still owed.
 
 - **Requirements (verified).** Windows 11 build 10.0.22621.2338 or later, 50 GB minimum, designation only at format time, C: not eligible, `fsutil devdrv trust` needs an elevated shell, performance mode needs a trusted volume with real-time protection on (https://learn.microsoft.com/en-us/windows/dev-drive/).
 - **Causal claim refuted.** The WinDev issue reports a 119,954-file tree delete at 58 s with protection on, 57 s with the folder excluded, and 45 s with protection disabled (https://github.com/microsoft/WinDev/issues/27). Defender does not explain the delete time. The restic thread is a backup scan, not a delete timing.
@@ -277,7 +277,8 @@ record and the caveats. Re-run the harness rather than trusting this list if the
    8. Item 8's open question is closed, and `--streams` stays opt-in for that reason.
 6. **FileId semantics. Answered for NTFS.** Hardlinks share one 128-bit `FileId`, and
    `fsutil file queryFileID <path>` (no `=`) prints the same value the handle API returns.
-   ReFS, Dev Drive and FAT come from the VHDX fixtures in the elevated half.
+   FAT32 and ReFS come from the VHDX fixtures in the elevated half (`bench/windows/admin.ps1`,
+   section 5). Nothing attaches or formats a Dev Drive, so Dev Drive stays unanswered.
 7. **Reparse gap. Closed and confirmed closed.** `is_symlink()` is true for a junction on this
    build, and the tool no longer depends on it: it tests `FILE_ATTRIBUTE_REPARSE_POINT`, so
    the DFS and dedup tags `is_symlink()` misses fall under the same rule. A junction fixture
@@ -310,7 +311,8 @@ record and the caveats. Re-run the harness rather than trusting this list if the
   totals against a full scan) instead of counting a stdout stream.
 - Run the benchmark list in section 4 and record results: done 2026-11-21, and the thread
   sweep decided the default (8 workers on Windows, `native::MAX_WORKERS`).
-- Item 11: Dev Drive guidance in the docs.
+- Item 11: Dev Drive guidance is written (`docs/DEV_DRIVE.md`). Running the tools on a real
+  Dev Drive is not done; the guidance says so row by row.
 - Done in 0.5.0: the tools merged under subcommands in one binary (`dusage
   scan|big|search|find|prune|du`), with the `fastdel` binary and `dusage fastdel|del`
   running `prune`; and fastdel presets (`--preset`, `--print-presets`).
@@ -518,10 +520,12 @@ smaller than that; `docs/BENCHMARKS.md` says so in its noise bullet and the
   was measured slower on `/usr` (6.4–7.5 s against 3.7–4.8 s), and the profile of
   the parity rows names no page faults, so ripgrep's advantage there is not
   mapping but asking the kernel fewer questions per file.
-- **`find --help` still lists five flags the parser rejects** (`--pre`,
-  `--pre-glob`, `--binary-files`, `-I`, `-d`), documented in the appendix of
-  `docs/SEARCH.md`. The other four it once carried (`--include`, `--exclude`,
-  `--exclude-dir`, `--iglob`) are now walk filters `find` honours.
+- **`find` has no content-search flags.** `--pre`, `--pre-glob`,
+  `--binary-files`, `-I` and `--directories` are refused (exit 2) and
+  `find --help` lists none of them as options; `-d` is find's deprecated
+  `-depth`, not `search`'s `-d ACTION`. `--include`, `--exclude`,
+  `--exclude-dir` and `--iglob` are walk filters `find` honours. A test reads
+  the flags out of the help text, so the two cannot drift apart again.
 
 **Open questions worth measuring later.**
 
@@ -538,8 +542,9 @@ smaller than that; `docs/BENCHMARKS.md` says so in its noise bullet and the
   search for needles longer than a couple of bytes.
 - Whether the expression walk can be parallelised per directory without losing
   `-prune`/`-depth` semantics.
-- `--stats` is one line today; a per-directory breakdown would make "why is this
-  slow" answerable without a profiler.
+- `search --stats` lists scan cost per directory (the ten slowest and a row for the
+  rest). It times the content scan only: time spent walking a directory, and
+  `du --stats`, still have no breakdown.
 
 ## macOS (x86_64 and arm64), as running
 
@@ -599,15 +604,24 @@ consequence it has for the next change here.
 
 **Open, each with what it costs.**
 
-- **The kqueue feed has a directory budget.** A watch is per-descriptor, so the feed admits
-  4096 directories; a tree past that gets no feed at all and every tick is a full rescan.
-  That is a behaviour change from Linux, whose inotify feed covers every directory or gives
-  up as a whole. Removing the ceiling is what MRI-13 exists to do.
-- **FSEvents is deferred, and MRI-13 carries it.** kqueue is what shipped for this port.
-  The reason recorded at the time was CoreFoundation against zero dependencies; the binding
-  turns out to be reachable — `#[link(name = "CoreFoundation", kind = "framework")]` is what
-  `core-foundation-sys` does with no build script — so the open question is the change feed's
-  session behaviour and its dropped-event path, not the dependency rule.
+- **The 4096-directory budget is historical, and this is what it cost.** The port first
+  shipped kqueue, whose watch is per-descriptor, so it admitted 4096 directories and a tree
+  past that got no feed at all — every tick a full rescan, and a silent behaviour difference
+  from Linux, whose inotify feed covers every directory or gives up as a whole. FSEvents
+  replaced it as the default (MRI-13): one stream covers a whole hierarchy, so the ceiling no
+  longer decides whether `--watch` works. kqueue survives only as the fallback when the stream
+  cannot start, and its budget applies only then.
+- **FSEvents is what ships, and three of its limits are worth knowing.** The stream is created
+  with `WatchRoot` and without `UseCFTypes`, so names arrive as raw C strings and a
+  non-UTF-8 filename survives; `MustScanSubDirs`, `EventIdsWrapped` and `RootChanged` become
+  `Err` from `poll`, which the engine already turns into a full rescan, and that — not kqueue
+  — is the fallback the owner asked for. A dropped batch cannot be produced on demand, so the
+  drop path is tested by injecting flags into the callback's ingest function and the test says
+  so; the delivery path is tested for real by writing a file and asserting it is reported.
+  Two limits remain for users: macOS 26 (Tahoe) has a report of FSEvents silently delivering
+  nothing to a client built against an older SDK (`fsevents/fsevents#406`), which the pinned
+  `macos-15` legs cannot reach but `macos-latest` could, and watching under Desktop, Documents,
+  Downloads or another user's home needs Full Disk Access for the calling binary.
 - **`df` has no macOS oracle.** Every `dusage df` number on macOS is checked against the
   kernel's own records and our arithmetic, not against BSD `df`: the row-comparison tests are
   `cfg(target_os = "linux")` because BSD `df` has no `--version` and prints a different set

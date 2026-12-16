@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 struct Fixture {
     root: PathBuf,
@@ -10,8 +11,14 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
-        let base =
-            std::env::temp_dir().join(format!("dusage_search_cli_{tag}_{}", std::process::id()));
+        // A counter, not just the tag: two tests that ask for the same tag run in parallel in
+        // one process, and a shared directory means one Drop deletes the other's fixture.
+        static N: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "dusage_search_cli_{tag}_{}_{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = fs::remove_dir_all(&base);
         let root = base.join("root");
         fs::create_dir_all(root.join("src/deep")).unwrap();
@@ -57,6 +64,30 @@ fn run_with_env(args: &[&str], root: &Path, env: &[(&str, &str)]) -> Output {
         c.env(k, v);
     }
     c.output().unwrap()
+}
+
+/// Create a file symlink, or say why it cannot be made here.
+///
+/// Windows needs SeCreateSymbolicLinkPrivilege — an elevated shell, or Developer Mode — and
+/// without it the call fails with ERROR_PRIVILEGE_NOT_HELD (1314). The cases that need a link
+/// to exercise `-lname` and `-ls` have nothing to assert in that state, so they report the
+/// reason and return instead of failing: a red test for a missing privilege hides the red that
+/// means something.
+fn file_symlink(target: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(target, link);
+    match made {
+        Ok(()) => true,
+        Err(e) if e.raw_os_error() == Some(1314) => {
+            eprintln!(
+                "skipped: creating a file symlink needs SeCreateSymbolicLinkPrivilege (error 1314) or Developer Mode"
+            );
+            false
+        }
+        Err(e) => panic!("symlink {} -> {}: {e}", link.display(), target.display()),
+    }
 }
 
 fn stdout(o: &Output) -> String {
@@ -504,6 +535,46 @@ fn hyperlink_format_wraps_paths_when_coloured() {
 }
 
 #[test]
+fn no_unicode_matches_bytes_on_non_ascii_lines() {
+    let f = Fixture::new("nounicode");
+    fs::write(
+        f.root.join("nou.txt"),
+        "café ÉCOLE
+plain
+",
+    )
+    .unwrap();
+    let out = |args: &[&str]| stdout(&run(args, &f.root));
+    assert_eq!(
+        out(&["search", "-o", "--no-filename", "-g", "nou.txt", r"^\w+"]),
+        "café
+plain
+"
+    );
+    assert_eq!(
+        out(&[
+            "search",
+            "-o",
+            "--no-filename",
+            "-g",
+            "nou.txt",
+            "--no-unicode",
+            r"^\w+"
+        ]),
+        "caf
+plain
+"
+    );
+    assert!(out(&["search", "-i", "école"]).contains("ÉCOLE"));
+    let o = run(&["search", "-i", "--no-unicode", "école"], &f.root);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(out(&["search", "-w", "--no-unicode", "caf"]).contains("café"));
+    let o = run(&["search", "--no-unicode", r"\p{L}"], &f.root);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--no-unicode"));
+}
+
+#[test]
 fn encoding_auto_and_forced() {
     let f = Fixture::new("encoding");
     let le: Vec<u8> = "needle in utf16\nsecond needle\n"
@@ -526,6 +597,44 @@ fn encoding_auto_and_forced() {
 
     let o = run(&["search", "--encoding", "klingon", "x"], &f.root);
     assert_eq!(code(&o), 2, "an unknown encoding is misuse");
+}
+
+#[test]
+fn encoding_takes_the_whatwg_labels() {
+    let f = Fixture::new("encodinglabels");
+    fs::write(
+        f.root.join("cp1251.txt"),
+        b"needle \xCF\xF0\xE8\xE2\xE5\xF2\n",
+    )
+    .unwrap();
+    fs::write(
+        f.root.join("cp1252.txt"),
+        b"needle \x80 5 \x93caf\xE9\x94\n",
+    )
+    .unwrap();
+    let hit = |label: &str, pattern: &str, file: &str| {
+        let o = run(&["search", "-l", "--encoding", label, pattern], &f.root);
+        assert!(stdout(&o).contains(file), "{label}: {}", stdout(&o));
+    };
+    // Every label of one encoding reaches the same decoder, in any case.
+    for label in ["windows-1251", "cp1251", "x-cp1251", "CP1251"] {
+        hit(label, "Привет", "cp1251.txt");
+    }
+    for label in ["windows-1252", "cp1252", "ascii", "l1"] {
+        hit(label, "€ 5 “café”", "cp1252.txt");
+    }
+    // The same bytes under another label are other letters.
+    hit("koi8-r", "оПХБЕР", "cp1251.txt");
+    // Without the flag the bytes are not UTF-8 and the word is not there.
+    let o = run(&["search", "-l", "Привет"], &f.root);
+    assert_eq!(code(&o), 1, "{}", stdout(&o));
+
+    // A multi-byte label is known, and refused by name rather than as a typo.
+    let o = run(&["search", "--encoding", "sjis", "x"], &f.root);
+    assert_eq!(code(&o), 2);
+    assert!(stderr(&o).contains("Shift_JIS"), "{}", stderr(&o));
+    let o = run(&["search", "--encoding", "klingon", "x"], &f.root);
+    assert!(stderr(&o).contains("unknown encoding"), "{}", stderr(&o));
 }
 
 #[test]
@@ -1638,12 +1747,14 @@ fn null_data_splits_on_nul() {
     let f = Fixture::new("nulldata");
     let dir = f.root.join("nd");
     fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("nul.dat"), b"aaa\0needle one\0ccc\0").unwrap();
+    // Not `nul.dat`: before Windows 11 a reserved device name keeps its meaning with an
+    // extension, so that write goes to the NUL device and the file never exists.
+    fs::write(dir.join("nulsep.dat"), b"aaa\0needle one\0ccc\0").unwrap();
     fs::write(dir.join("plain.txt"), "alpha needle beta\nsecond\n").unwrap();
 
     // A record ends at NUL, the record number counts records, and the output ends the same
     // way, so `dusage search --null-data … | xargs -0` works.
-    let nul = dir.join("nul.dat").display().to_string();
+    let nul = dir.join("nulsep.dat").display().to_string();
     let plain = dir.join("plain.txt").display().to_string();
     let rec = run(&["search", "--null-data", "-n", "needle"], &dir);
     assert_eq!(code(&rec), 0, "{}", stderr(&rec));
@@ -2821,6 +2932,21 @@ fn every_flag_the_find_help_names_is_accepted() {
             .unwrap();
         assert_eq!(code(&o), 2, "{gone} should be refused by find, not ignored");
     }
+    // The prose above OPTIONS has to say what the parser does with them: `-d` is not an
+    // unknown option, it is find's deprecated `-depth`.
+    assert!(
+        !help.contains("-d/--directories"),
+        "the find help still calls -d an unknown option"
+    );
+    assert!(
+        help.contains("deprecated spelling of\n-depth"),
+        "the find help does not say what -d means"
+    );
+    let (_f, dir) = expr_tree("find_dash_d");
+    let o = find_at(&dir, &["-d", "-name", "a.rs"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    assert!(stdout(&o).contains("a.rs"), "{}", stdout(&o));
+    assert!(stderr(&o).contains("use -depth instead"), "{}", stderr(&o));
     // The glob-narrowing spellings the help names do narrow a path search.
     let (_f, dir) = expr_tree("find_glob_flags");
     let o = run(&["find", "--include", "*.rs", "*"], &dir);
@@ -2898,10 +3024,9 @@ fn find_ls_prints_finds_columns_and_a_link_target() {
     let (_f, dir) = expr_tree("expr_ls");
     let target = dir.join("b.md");
     let link = dir.join("link.md");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_file(&target, &link).unwrap();
+    if !file_symlink(&target, &link) {
+        return;
+    }
 
     let out = stdout(&find_at(&dir, &["-name", "a.rs", "-ls"]));
     let line = out.lines().next().unwrap_or_default();
@@ -2971,10 +3096,9 @@ fn find_lname_matches_the_link_target() {
     let (_f, dir) = expr_tree("expr_lname");
     let target = dir.join("b.md");
     let link = dir.join("link.md");
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&target, &link).unwrap();
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_file(&target, &link).unwrap();
+    if !file_symlink(&target, &link) {
+        return;
+    }
 
     let hit = stdout(&find_at(&dir, &["-lname", "*.md"]));
     assert!(hit.contains(&shown(&dir, "link.md")), "{hit}");
@@ -3095,5 +3219,157 @@ fn macos_fstype_selects_by_the_type_the_kernel_reports() {
         stderr(&o).is_empty(),
         "an unmounted type was reported as an error: {}",
         saw(&o)
+    );
+}
+
+#[test]
+fn glob_case_insensitive_applies_to_every_glob() {
+    let f = Fixture::new("globicase");
+    fs::write(f.root.join("keep.rs"), "needle\n").unwrap();
+    fs::write(f.root.join("drop.py"), "needle\n").unwrap();
+    let files = |args: &[&str]| {
+        let o = run(args, &f.root);
+        let out = stdout(&o);
+        (out.contains("keep.rs"), out.contains("drop.py"))
+    };
+
+    // A plain `-g` keeps its case: `*.RS` selects nothing here.
+    assert_eq!(
+        files(&["search", "-l", "-g", "*.RS", "needle"]),
+        (false, false)
+    );
+    assert_eq!(
+        files(&[
+            "search",
+            "-l",
+            "--glob-case-insensitive",
+            "-g",
+            "*.RS",
+            "needle"
+        ]),
+        (true, false)
+    );
+    // Negated globs and the grep spellings fold too.
+    assert_eq!(
+        files(&[
+            "search",
+            "-l",
+            "--glob-case-insensitive",
+            "-g",
+            "!*.RS",
+            "needle"
+        ]),
+        (false, true)
+    );
+    assert_eq!(
+        files(&[
+            "search",
+            "-l",
+            "--glob-case-insensitive",
+            "--exclude",
+            "*.PY",
+            "needle"
+        ]),
+        (true, false)
+    );
+    // The last spelling wins.
+    assert_eq!(
+        files(&[
+            "search",
+            "-l",
+            "--glob-case-insensitive",
+            "--no-glob-case-insensitive",
+            "-g",
+            "*.RS",
+            "needle"
+        ]),
+        (false, false)
+    );
+    assert_eq!(
+        files(&[
+            "search",
+            "-l",
+            "--no-glob-case-insensitive",
+            "--glob-case-insensitive",
+            "-g",
+            "*.RS",
+            "needle"
+        ]),
+        (true, false)
+    );
+}
+
+/// The `(files, matches, directory)` of every per-directory row `--stats` printed.
+fn stats_rows(stderr: &str) -> Vec<(u64, u64, String)> {
+    let mut rows = Vec::new();
+    for line in stderr.lines() {
+        let (Some(f), Some(m)) = (line.find(" files "), line.find(" matches  ")) else {
+            continue;
+        };
+        let last = |s: &str| s.split_whitespace().last().unwrap().parse::<u64>().unwrap();
+        rows.push((
+            last(&line[..f]),
+            last(&line[..m]),
+            line[m + " matches  ".len()..].to_string(),
+        ));
+    }
+    rows
+}
+
+#[test]
+fn stats_breaks_the_scan_down_by_directory() {
+    let fx = Fixture::new("stats_dirs");
+    let plain = run(&["search", "-j1", "needle"], &fx.root);
+    let o = run(&["search", "-j1", "--stats", "needle"], &fx.root);
+    assert_eq!(o.stdout, plain.stdout, "--stats changed stdout");
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(!String::from_utf8_lossy(&plain.stderr).contains("by directory"));
+
+    let summary = err.lines().find(|l| l.contains("files scanned")).unwrap();
+    let num = |after: &str| -> u64 {
+        let head = &summary[..summary.find(after).unwrap()];
+        let word = head.split(|c: char| !c.is_ascii_digit()).next_back();
+        word.unwrap().parse().unwrap()
+    };
+    let rows = stats_rows(&err);
+    assert!(err.contains("by directory, slowest first"), "{err}");
+    assert_eq!(
+        rows.iter().map(|r| r.0).sum::<u64>(),
+        num(" files scanned"),
+        "{err}"
+    );
+    assert_eq!(
+        rows.iter().map(|r| r.1).sum::<u64>(),
+        num(" matches,"),
+        "{err}"
+    );
+    // A file counts under its own directory, not under an ancestor.
+    let of = |dir: &Path| {
+        let name = dir.to_string_lossy();
+        rows.iter().find(|r| r.2 == name).map(|r| (r.0, r.1))
+    };
+    assert_eq!(of(&fx.root.join("tests")), Some((1, 2)), "{err}");
+    assert_eq!(of(&fx.root.join("src")), Some((1, 2)), "{err}");
+    assert_eq!(of(&fx.root.join("src").join("deep")), Some((1, 0)), "{err}");
+    assert_eq!(of(&fx.root.join("node_modules").join("pkg")), None, "{err}");
+}
+
+#[test]
+fn stats_folds_directories_past_the_tenth_into_one_row() {
+    let fx = Fixture::new("stats_fold");
+    for i in 0..12 {
+        let d = fx.root.join(format!("many/d{i:02}"));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("f.txt"), "needle\n").unwrap();
+    }
+    let o = run(&["search", "--stats", "needle"], &fx.root.join("many"));
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    let rows = stats_rows(&err);
+    assert!(err.contains("(10 of 12;"), "{err}");
+    assert_eq!(rows.len(), 11, "{err}");
+    assert_eq!(
+        rows[10],
+        (2, 2, "(2 more directories)".to_string()),
+        "{err}"
     );
 }

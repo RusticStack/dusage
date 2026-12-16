@@ -70,7 +70,7 @@ not a warning, and so is a flag that `find` does not take.
 | `-a`, `--text` | `grep -a` / `rg -a` | Binary files are always *searched*; the flag only replaces the one-line `Binary file … matches` summary with normal output. ripgrep's default is to stop at the NUL ([GUIDE](https://github.com/BurntSushi/ripgrep/blob/master/GUIDE.md#automatic-filtering)). |
 | `-j N`, `--threads N` | `rg -j` | Default is one worker per core, clamped to 4..16, with 8 on a machine that will not report a core count (`src/cli.rs`). Output order does not depend on it — see §5.3. |
 | `--max-depth N`, `--max-filesize SIZE` | `find -maxdepth`, `rg --max-filesize` | `--max-depth N` is `find -maxdepth N` exactly: measured on a three-level tree, `--max-depth 1` lists the root's children and `--max-depth 2` the grandchildren, the same set `find -maxdepth 1` and `-maxdepth 2` print. `--max-filesize` is applied during the walk from the size the enumerator already returned, so an oversized file is never opened; a file named explicitly on the command line bypasses it. Sizes accept `K/M/G/T`, binary multiples. |
-| `--encoding NAME` | `rg -E`, `--encoding` | `auto` (default), `utf-8`, `utf-16le`, `utf-16be`, `latin1`; an unknown name is exit 2 with the list (`dusage: unknown encoding "klingon" (auto, utf-8, utf-16le, utf-16be, latin1)`). Search always runs on UTF-8 bytes, so a forced encoding or a detected UTF-16 file is transcoded first. Auto-detection answers only UTF-8, UTF-16LE or UTF-16BE — Latin-1 is never guessed, it must be asked for. **Not ripgrep's `-E`**: rg's `-E` is `--encoding` ([rg(1)](https://man.archlinux.org/man/rg.1.en)), while `-E` here is grep's `--extended-regexp`, so `rg -E utf-16le` reaches this parser as a regex dialect flag and a pattern of `utf-16le`. |
+| `--encoding NAME` | `rg -E`, `--encoding` | `auto` (default), `utf-8`, `utf-16le`, `utf-16be`, `latin1`, or any single-byte label of the WHATWG Encoding Standard (`windows-1252`, `cp1251`, `iso-8859-15`, `koi8-r`, `ibm866`, ...; see 1.3 for the set); an unknown name is exit 2 (`dusage: unknown encoding "klingon" (auto, utf-8, ...)`), and so is a multi-byte label, named as such. Search always runs on UTF-8 bytes, so a forced encoding or a detected UTF-16 file is transcoded first. Auto-detection answers only UTF-8, UTF-16LE or UTF-16BE — Latin-1 is never guessed, it must be asked for. **Not ripgrep's `-E`**: rg's `-E` is `--encoding` ([rg(1)](https://man.archlinux.org/man/rg.1.en)), while `-E` here is grep's `--extended-regexp`, so `rg -E utf-16le` reaches this parser as a regex dialect flag and a pattern of `utf-16le`. |
 | `-Z`, `--null`, `-0` | `rg --null` / `grep -Z` | A NUL instead of `:` after the file name, for `xargs -0`. |
 | `--null-data` | `rg --null-data` | Records are separated by NUL instead of a newline, and the output ends each record the same way, so `dusage search --null-data … \| xargs -0` is safe (measured: the `-o` output ends in `\0`). A record is cut in memory rather than streamed, since the line scanner is built around a newline; `-c`, `-l`, `-o` and `-n` count and print by record. |
 | `-z`, `--search-zip` | `rg -z` | Expands a compressed file and searches the contents. gzip, bzip2, lz4, xz and zstd are recognised by their magic and brotli by its `.br` extension, since it has no signature; every member of a multi-member file is expanded in order. Measured with one file per format: `search -z -l needle` lists all six and the uncompressed original. Each format has its own decoder written in std — `src/archive.rs` (gzip/DEFLATE and the CRC-32 it checks with), `src/archive_bz2.rs`, `src/archive_lz4.rs`, `src/archive_xz.rs`, `src/archive_zstd.rs` and `src/archive_brotli.rs`. A member that starts with the right magic and then ends early is reported as an unreadable path and exits 2 (measured on a truncated gzip); a file without the magic is simply searched as text, so a bogus `.gz` is a normal non-match. |
@@ -91,7 +91,7 @@ not a warning, and so is a flag that `find` does not take.
 | `--line-regexp` | `grep -x` / `rg -x` | Wraps the pattern in `^(?:...)$`. There is no short form because `-x` here means `--one-filesystem`. |
 | `--json` | `rg --json` | Different shape: one JSON document for the whole run, not JSON Lines. See §4.2. |
 | `--color[=WHEN]` | `grep --color`, `rg --color` | `always`/`yes`/`true`, `never`/`no`/`false`, `auto`. Only the `--color=WHEN` spelling is parsed; `auto` — and an unrecognised WHEN, which is not an error — consults `is_terminal()` on stdout, so a pipe stays plain. |
-| `--stats` | `rg --stats` | One summary line on **stderr**, not stdout: `dusage: 1 files scanned (1 binary), 1 matched, 1 matches, 0 errors, 712.99µs` (measured). |
+| `--stats` | `rg --stats` | One summary line on **stderr**, not stdout: `dusage: 1 files scanned (1 binary), 1 matched, 1 matches, 0 errors, 712.99µs` (measured). Under it, also on stderr, what the scan cost per directory: a `by directory, slowest first (N of M; ...)` header, then one row per directory for the ten whose files took longest to open, read and match (`7.06ms      27 files    1.61 MB    1694 matches  src`, measured), and one `(K more directories)` row for the rest. A file counts under its own parent, not under an ancestor; the times are summed over the worker threads, so they can exceed the wall clock; a search of stdin has no rows. |
 | `--no-messages` | `rg --no-messages` | Drops the "path(s) could not be read" line. |
 | `--help`, `-V`, `--version` | — | `--help` prints the help text (`-h` does not; it is `--no-filename`). `-V` prints `dusage <version>`. |
 
@@ -133,15 +133,18 @@ an argument is expression syntax (see "The expression form" after the table).
 | `--color[=WHEN]` | `ls --color`-ish | Colours the printed path only, in both forms. |
 | `-u`, `--unrestricted` | `rg -u` | `-u` drops the ignore rules, `-uu` also takes hidden paths (both measured on a tree holding `node_modules` and a `.gitignore`). `find` never reads contents, so the third `-u` has nothing to add. |
 | `--no-messages` | `rg --no-messages` | Drops the "path(s) could not be read" line. |
-| `--help`, `-V`, `--version` | — | `find -h` is rejected as an unknown option here, unlike `search`, where `-h` is `--no-filename`. |
+| `-h`, `--help`, `-V`, `--version` | — | `find -h` is help, unlike `search`, where `-h` is `--no-filename`. |
 
-**Advertised but rejected.** `find --help` still lists nine flags that the
-parser does not accept: `--include`, `--exclude`, `--exclude-dir`, `--pre`,
-`--pre-glob`, `--binary-files`, `-I`, `-d`/`--directories` and `--iglob`. Each
-is exit 2 (measured, one flag per run): eight with `unknown predicate`, and `-d`
-by starting an expression, which makes the `*` after it a misplaced path
-(`paths must precede expression`). Only `-g`/`--glob` and `-t`/`--type` narrow a
-globbing `find` walk; the rest of that block is a copy of the `search` help.
+**Search-only flags.** `find` matches paths, not contents, so `--pre`,
+`--pre-glob`, `--binary-files`, `-I` and `--directories` are not `find` flags:
+its help lists none of them as options and each is exit 2 with `unknown
+predicate` (measured, one flag per run). `-d` is not `search`'s `-d ACTION`
+here: it starts an expression as find's deprecated spelling of `-depth`, so
+`find . -d` lists depth-first with a warning, and `find '*' . -d skip` is exit 2
+(`paths must precede expression`). `--include`, `--exclude`, `--exclude-dir` and
+`--iglob` are walk filters `find` honours, next to `-g`/`--glob` and
+`-t`/`--type`. `tests/flag_coverage.rs` and
+`every_flag_the_find_help_names_is_accepted` keep the help and the parser in step.
 
 #### The expression form
 
@@ -207,9 +210,9 @@ partial stand-in in the parser.
 | `-l` vs `--files-without-match` | rg spells the negative form `--files-without-match` and reserves `-L` for `--follow` ([rg(1)](https://man.archlinux.org/man/rg.1.en)). | We spell it `-L`. That is a direct letter collision: a script written for rg that passes `-L` to follow symlinks gets a list of files with no matches instead. |
 | `-E` vs `--encoding` | rg's `-E` is `--encoding` ([rg(1)](https://man.archlinux.org/man/rg.1.en), `-E, --encoding`). | `-E` here is grep's `--extended-regexp`, so `rg -E utf-16le` becomes a dialect flag plus a pattern of `utf-16le`. Use `--encoding utf-16le`. |
 | `-I` vs `--no-filename` | rg's `-I` is `--no-filename` ([rg(1)](https://man.archlinux.org/man/rg.1.en), `-I, --no-filename`). | `-I` here is grep's `--binary-files=without-match`. Use `-h` for no file name. |
-| `--no-unicode` | Turns off Unicode-aware matching, so `\w`, `\d`, `\b` and case folding are ASCII ([rg(1)](https://man.archlinux.org/man/rg.1.en), `--no-unicode`). | Absent, and now it matters less: the engine already answers ASCII lines with the byte program and only decodes a non-ASCII line (§2.3). There is no switch that forces byte semantics on a non-ASCII line. |
-| `--glob-case-insensitive` | Folds every `-g` glows without case ([rg(1)](https://man.archlinux.org/man/rg.1.en)). | Absent; the per-file `--ignore-file-case-insensitive` switch exists, `--iglob` folds a single glob, and there is no global switch. |
-| `--encoding` label set | rg accepts a few dozen labels and maps each to a codec ([rg(1)](https://man.archlinux.org/man/rg.1.en), `--encoding`). | Five names only: `auto`, `utf-8`, `utf-16le`, `utf-16be`, `latin1`. A UTF-32 or Shift-JIS tree cannot be read. |
+| `--no-unicode` | Turns off Unicode-aware matching, so `\w`, `\d`, `\b` and case folding are ASCII ([rg(1)](https://man.archlinux.org/man/rg.1.en), `--no-unicode`). | Supported. The pattern gets no character program, so `.`, `\w`, `\d`, `\s`, `\b`, negated classes, `-w` and `-i` keep their ASCII/byte meaning on every line, non-ASCII ones included; a non-ASCII character in the pattern is its UTF-8 bytes. `\p{..}` and a non-ASCII class member are refused with exit 2 instead of being narrowed. It does not reach `-P`: the backtracking engine has no Unicode switch. There is no `--unicode` to take it back. |
+| `--glob-case-insensitive` | Folds every `-g` glob without case ([rg(1)](https://man.archlinux.org/man/rg.1.en)). | Supported, with `--no-glob-case-insensitive` and last-one-wins: every `-g`/`--glob`, `--include`, `--exclude` and `--exclude-dir` is read as an `--iglob`. `-t` types keep their case. |
+| `--encoding` label set | rg accepts the labels of the WHATWG Encoding Standard and maps each to a codec ([rg(1)](https://man.archlinux.org/man/rg.1.en), `--encoding`). | Every label is recognised. UTF-8, UTF-16LE/BE, `replacement`, `x-user-defined` and the 28 single-byte encodings (windows-125x, windows-874, ISO-8859-2..16, KOI8-R/U, IBM866, macintosh, x-mac-cyrillic) are decoded. The multi-byte ones (GBK, gb18030, Big5, EUC-JP, ISO-2022-JP, Shift_JIS, EUC-KR) are refused by name with exit 2: a Shift-JIS tree cannot be read. `latin1`, `latin-1`, `iso-8859-1`, `iso8859-1` and `iso_8859_1` stay true ISO-8859-1 where rg reads them as windows-1252 (they differ only in 0x80..0x9F); `ascii`, `cp1252`, `l1` and the other labels mean windows-1252 as in rg. UTF-32 is not in the standard and is refused by both. |
 | `--hyperlink-format` | Terminal hyperlinks around printed paths ([rg(1)](https://man.archlinux.org/man/rg.1.en)). | Supported: ripgrep's variables (`{path}`, `{host}`, `{line}`, `{column}`, `{wslprefix}`) and aliases (`default`, `none`, `file`, `grep+`, `kitty`, `macvim`, `textmate`, `vscode`, `vscode-insiders`, `vscodium`, `cursor`). Links are OSC 8 and are written only when colour is, on the path of a row, a heading and an `-l` listing, and on the line number under a heading. `{host}` comes from `COMPUTERNAME`/`HOSTNAME` or `/proc/sys/kernel/hostname` or `/etc/hostname`, with no system call, so it is empty on macOS unless `HOSTNAME` is exported; there is no `--hostname-bin`. `find`, `-c`, `--json` and `--vimgrep` rows print no links. |
 | `--debug`, `--trace`, `--pcre2-version`, `--no-config` | Diagnostics, the PCRE2 build version, and refusing configuration files ([rg(1)](https://man.archlinux.org/man/rg.1.en)). | Absent and rejected as unknown options (each measured exit 2). There is no configuration file to refuse and no diagnostic tracing; `--stats` and the timing line are the whole reporting surface. |
 
@@ -865,11 +868,10 @@ here:
    prefix: the listing prints `big.txt` while `path` carries `./big.txt`. Both
    are measured above and both are intentional, but they are easy to confuse
    when a script switches between them.
-6. `find --help` still lists five flags it does not accept: `--pre`,
-   `--pre-glob`, `--binary-files`, `-I` and `-d` each exit 2 (four as `unknown
-   predicate`, `-d` as a misplaced expression). The block is a copy of the
-   `search` option list; the other four it used to carry (`--include`,
-   `--exclude`, `--exclude-dir`, `--iglob`) are now walk filters `find` honours.
+6. `find -d` is not `search -d ACTION`: it is find's deprecated `-depth` and
+   starts an expression. The content-search flags `--pre`, `--pre-glob`,
+   `--binary-files`, `-I` and `--directories` are refused by `find` (exit 2,
+   `unknown predicate`) and its help no longer lists them as options.
 
 Entries that used to sit here — bundled short flags, `-exec` with `-execdir` in
 one expression, `-F` with a single `-e`/`-f` pattern holding a regex
