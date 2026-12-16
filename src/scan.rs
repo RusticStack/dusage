@@ -22,7 +22,8 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 #[cfg(windows)]
-const MFT_INDEX_MASK: u64 = 0xFFFF_FFFF_FFFF;
+mod mft_tree;
+
 #[cfg(windows)]
 const MFT_ROOT_RECORD: u64 = 5;
 
@@ -430,10 +431,10 @@ fn run_mft(o: &ScanOptions) -> io::Result<Scanned> {
     let root_idx = if abs.components().count() <= 2 {
         MFT_ROOT_RECORD
     } else {
-        enumerate::file_id_of(&abs)? as u64 & MFT_INDEX_MASK
+        enumerate::file_id_of(&abs)? as u64 & mft_tree::INDEX_MASK
     };
-    let mut ents: Vec<mft::MftEntry> = Vec::new();
-    mft::scan_volume(letter, &mut |e| ents.push(e)).map_err(|e| {
+    let each = |p: &mut mft_tree::Part, r: &mft::Record| p.add(o, root_idx, r);
+    let (parts, _) = mft::fold_volume(letter, &each).map_err(|e| {
         if enumerate::is_denied(&e) {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -443,96 +444,13 @@ fn run_mft(o: &ScanOptions) -> io::Result<Scanned> {
             e
         }
     })?;
-    let approx = ents.iter().filter(|e| e.approx).count();
+    let approx: u64 = parts.iter().map(|p| p.approx).sum();
     if approx > 0 {
         eprintln!(
             "dusage: note: {approx} MFT records have approximate sizes (attribute lists); counted as read"
         );
     }
-    // One link per (parent, name): a file with several hardlinks appears under every
-    // directory that names it, like a directory walk sees it; --dedup-hardlinks then
-    // counts it once, keyed by its record number.
-    struct Link<'a> {
-        parent: u64,
-        name: &'a OsStr,
-        e: &'a mft::MftEntry,
-    }
-    let mut links: Vec<Link> = Vec::with_capacity(ents.len());
-    for e in &ents {
-        links.push(Link {
-            parent: e.parent & MFT_INDEX_MASK,
-            name: &e.name,
-            e,
-        });
-        for (p, n) in &e.other_names {
-            links.push(Link {
-                parent: p & MFT_INDEX_MASK,
-                name: n,
-                e,
-            });
-        }
-    }
-    links.sort_unstable_by_key(|l| l.parent);
-    let children = |r: u64| -> &[Link] {
-        let lo = links.partition_point(|l| l.parent < r);
-        let hi = links.partition_point(|l| l.parent <= r);
-        &links[lo..hi]
-    };
-    let dedup = o.dedup_hardlinks.then(Dedup::new);
-    let mut tops = vec![TopData::default()];
-    let mut listed = HashSet::new();
-    let mut stack: Vec<(u64, PathBuf, usize)> = Vec::new();
-    let mut visit =
-        |tops: &mut Vec<TopData>, stack: &mut Vec<_>, dir: &Path, top: Option<usize>, l: &Link| {
-            let e = l.e;
-            if e.frn & MFT_INDEX_MASK == l.parent {
-                return; // the root record is its own parent
-            }
-            let t = top.unwrap_or(tops.len());
-            if e.is_dir && e.reparse {
-                tops[0].skipped += 1;
-                return;
-            }
-            if top.is_none() {
-                listed.insert(key(l.name));
-                tops.push(TopData {
-                    name: l.name.to_os_string(),
-                    is_dir: e.is_dir,
-                    ..Default::default()
-                });
-            }
-            if e.is_dir {
-                stack.push((e.frn & MFT_INDEX_MASK, dir.join(l.name), t));
-            } else {
-                let id = if e.other_names.is_empty() {
-                    0 // single link: nothing to dedup
-                } else {
-                    (e.frn & MFT_INDEX_MASK) as u128 + 1
-                };
-                let info = FileInfo {
-                    name: l.name,
-                    size: e.size,
-                    alloc: e.alloc,
-                    id,
-                    plain: false,
-                };
-                count_file(o, dedup.as_ref(), &mut tops[t], dir, &info);
-            }
-        };
-    for e in children(root_idx) {
-        visit(&mut tops, &mut stack, &o.root, None, e);
-    }
-    while let Some((r, path, t)) = stack.pop() {
-        tops[t].totals.dirs += 1;
-        for e in children(r) {
-            visit(&mut tops, &mut stack, &path, Some(t), e);
-        }
-    }
-    Ok(Scanned {
-        tops,
-        src: Source::Mft,
-        listed,
-    })
+    Ok(mft_tree::tally(o, root_idx, parts))
 }
 
 #[cfg(not(windows))]

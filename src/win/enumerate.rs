@@ -327,7 +327,7 @@ fn rd<T: Copy>(buf: &[u8], off: usize) -> io::Result<T> {
 
 /// The name of one record. A pure-ASCII name (nearly every one) is already its own WTF-8
 /// encoding, so it is narrowed with one allocation; anything else takes the transcoder.
-fn name_of(raw: &[[u8; 2]]) -> OsString {
+pub(super) fn name_of(raw: &[[u8; 2]]) -> OsString {
     if raw.iter().all(|c| c[0] < 0x80 && c[1] == 0) {
         let ascii: Vec<u8> = raw.iter().map(|c| c[0]).collect();
         if let Ok(s) = String::from_utf8(ascii) {
