@@ -1198,6 +1198,11 @@ where
                 }
                 if let Some(job) = kid {
                     let child = open_cursor(ahead.take(job, o), &mut stats, seq);
+                    // Replenish the read-ahead with this directory's remaining siblings:
+                    // `want` drops whatever is past the bound, and nothing else re-asks
+                    // for a sibling, so without this the pool drains after the first
+                    // AHEAD directories and the merge reads the rest itself, one by one.
+                    ahead.want(cur.kids.iter());
                     seq += 1;
                     ahead.want(child.kids.iter());
                     if child.head().is_some() {
