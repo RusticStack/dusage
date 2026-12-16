@@ -597,12 +597,6 @@ fn read_job(
         children: Vec::new(),
     };
     let mut rules = (*job.rules).clone();
-    if !o.no_ignore {
-        rules.push_dir(&job.dir, &job.rel);
-    }
-    // One shared copy of this directory's rules, handed to every child as a pointer: cloning
-    // the rule stack once per child instead costs a copy of every glob and ignore pattern.
-    let rules = Arc::new(rules);
     let mut ents = Vec::new();
     if let Err(e) = enumerate::list(&job.dir, &mut ents, &mut out.stats.errors) {
         if e.kind() != io::ErrorKind::NotFound {
@@ -610,6 +604,28 @@ fn read_job(
         }
         return out;
     }
+    // The listing is in hand before the directory's own ignore files are stacked, so
+    // their presence is read off it instead of probed: three failed opens per directory
+    // cost more than the listing they sit next to. Rules read here still govern this
+    // directory's entries below and its children's jobs through the shared Arc.
+    if !o.no_ignore {
+        let (mut has_gitignore, mut has_ignore, mut has_git) = (false, false, false);
+        for e in &ents {
+            let shown = name_text(&e.name);
+            has_gitignore |= crate::ignore::listed_name(&shown, ".gitignore");
+            has_ignore |= crate::ignore::listed_name(&shown, ".ignore");
+            has_git |= crate::ignore::listed_name(&shown, ".git");
+        }
+        rules.push_dir_listed(&job.dir, &job.rel, &|want: &str| match want {
+            ".gitignore" => has_gitignore,
+            ".ignore" => has_ignore,
+            ".git" => has_git,
+            _ => false,
+        });
+    }
+    // One shared copy of this directory's rules, handed to every child as a pointer: cloning
+    // the rule stack once per child instead costs a copy of every glob and ignore pattern.
+    let rules = Arc::new(rules);
     out.stats.dirs_walked += 1;
     let rel = job.rel.as_str();
     let dir_hit = rules.builtin_under(rel);
@@ -1198,6 +1214,11 @@ where
                 }
                 if let Some(job) = kid {
                     let child = open_cursor(ahead.take(job, o), &mut stats, seq);
+                    // Replenish the read-ahead with this directory's remaining siblings:
+                    // `want` drops whatever is past the bound, and nothing else re-asks
+                    // for a sibling, so without this the pool drains after the first
+                    // AHEAD directories and the merge reads the rest itself, one by one.
+                    ahead.want(cur.kids.iter());
                     seq += 1;
                     ahead.want(child.kids.iter());
                     if child.head().is_some() {
