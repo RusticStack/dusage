@@ -801,6 +801,28 @@ other programs throughout: read its row as a direction, not a size. `--mft` now 
 time reading: raw reads of the table reach 1.6-2.0 GB/s on the faster drive whatever the chunk
 size, at 8 or 16 workers, and fall off at 32.
 
+### Reading the file table (2026-12-17)
+
+`scan --mft` before and after skipping free records and sharing one overlapped volume handle.
+Same desktop, interleaved runs, medians (two runs each on the hard disk, so a range).
+
+| Volume | Before | After |
+|---|---:|---:|
+| NVMe, 1.14M directories, 5.5M files | 7.7 s | 5.0 s |
+| second NVMe, 0.46M directories, 4.9M files | 11.1 s | 6.7 s |
+| hard disk, 0.79M directories, 6.7M files | 58-122 s | 46-49 s |
+
+- **Half the table was empty.** 52% of the records of the first volume were free, in gaps that let
+  a 64 KiB threshold skip 36% of the bytes.
+- **A handle per worker cost more than it gave.** Raw reads fell from 2.4 GB/s at 4 handles to
+  0.2 GB/s at 64, whatever the chunk size, because the first read through each new handle flushes
+  the volume. With one handle the worker count stops mattering.
+- **What is left is the drive.** The table reads at 2.1 GB/s from the volume and 2.3 GB/s from the
+  bare disk on the first drive, 1.1 GB/s either way on the second.
+- **A directory walk slows the next table read.** With last-access updates on (the default), the
+  walk dirties a record per directory and the drive is still writing them back: 6-8 s became up to
+  23 s. Do not time `--mft` straight after a walk.
+
 ### Caveats for this section
 
 - **The antivirus is part of the measurement.** The first pass over the freshly built 1M tree

@@ -12,6 +12,8 @@
   the same output, for 8 to 21 MB more peak memory in the trees measured.
 - **`--mft` uses a fifth of the memory or less, and is about 40% faster on NVMe** (2.8 GB to
   0.5 GB on a volume of 5.6M files). On a hard disk the time is unchanged: the disk is the limit.
+- **`--mft` is about another third faster** (7.7 to 5.0 s on an NVMe volume of 5.5M files): it skips
+  the free parts of the file table and reads through one handle instead of sixteen.
 - `scan` no longer decodes the names of files it only counts.
 
 ## [0.6.0] - 2026-12-16

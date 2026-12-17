@@ -421,7 +421,8 @@ pub fn parse_record(record: &[u8], index: u64) -> Result<Option<MftEntry>, Strin
 pub fn scan_volume(letter: char, f: &mut dyn FnMut(MftEntry)) -> std::io::Result<MftStats>;
 /// The same read, folded per worker: `Record` borrows its names from the record, so only the ones
 /// wanted are decoded. `scan --mft` uses this with `scan::mft_tree::Part`.
-pub fn fold_volume<S: Default + Send>(letter: char, each: &(dyn Fn(&mut S, &Record<'_>) + Sync))
+/// Setting `stop` ends it early with `Interrupted`.
+pub fn fold_volume<S: Default + Send>(letter: char, stop: &AtomicBool, each: &(dyn Fn(&mut S, &Record<'_>) + Sync))
     -> std::io::Result<(Vec<S>, MftStats)>;
 pub struct MftStats { pub records: u64, pub in_use: u64, pub parse_errors: u64, pub approx_records: u64, pub elapsed: std::time::Duration }
 ```
@@ -430,9 +431,11 @@ and the rest go to `other_names`. `scan` walks one link per (parent, name), and
 `--dedup-hardlinks` keys on the record index. Sizes come from the unnamed `$DATA` (resident:
 value length, `alloc = 0`; non-resident: the VCN-0 extent's data and allocated sizes).
 
-`scan_volume` splits the `$MFT` stream into record-aligned 4 MiB jobs (sparse runs skipped) and
-runs up to 16 workers. Each worker has its own `FILE_FLAG_NO_BUFFERING` volume handle (synchronous
-I/O on one handle is serialised) and a 4 KiB-aligned buffer. Base records with an
+`fold_volume` splits the `$MFT` stream into record-aligned jobs of at most 4 MiB, without sparse
+runs and without stretches of 64 KiB or more that `$MFT`'s own `$BITMAP` marks free (if the bitmap
+cannot be read, everything is). Up to 16 workers read them through one `FILE_FLAG_NO_BUFFERING |
+FILE_FLAG_OVERLAPPED` volume handle into 4 KiB-aligned buffers. One handle matters: NTFS flushes the
+volume at the first read through each new one, 0.1-0.4 s a time. Base records with an
 `$ATTRIBUTE_LIST` are held, and extension records (non-zero base reference) are collected by base
 index. Both are merged after all workers finish, so names and `$DATA` in extension records count.
 `approx` is set only when a list-bearing file still has no `$DATA` header; `scan` prints a note
