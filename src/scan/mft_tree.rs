@@ -343,6 +343,9 @@ mod tests {
                     size: r.size,
                     alloc: r.size / 2,
                     reparse: r.reparse,
+                    reparse_tag: 0,
+                    modified: 0,
+                    resident: false,
                     approx: false,
                     links: links
                         .map(|((p, _), utf16)| Link {

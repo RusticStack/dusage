@@ -26,8 +26,7 @@ use std::collections::HashMap;
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::windows::fs::FileExt;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -62,6 +61,12 @@ pub struct Record<'a> {
     pub size: u64,
     pub alloc: u64,
     pub reparse: bool,
+    /// What kind of reparse point; 0 for none.
+    pub reparse_tag: u32,
+    /// Last write as a FILETIME: 100 ns ticks since 1601.
+    pub modified: u64,
+    /// The contents live inside the record, so `alloc` is 0.
+    pub resident: bool,
     pub approx: bool,
     /// Every non-DOS name, the primary one first; never empty.
     pub links: Vec<Link<'a>>,
@@ -117,20 +122,62 @@ pub struct MftStats {
 const FILE_MAGIC: &[u8; 4] = b"FILE";
 const FLAG_IN_USE: u16 = 0x1;
 const FLAG_DIR: u16 = 0x2;
+const ATTR_STANDARD_INFORMATION: u32 = 0x10;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_DATA: u32 = 0x80;
+const ATTR_BITMAP: u32 = 0xB0;
 const ATTR_REPARSE_POINT: u32 = 0xC0;
 const ATTR_END: u32 = 0xFFFF_FFFF;
 const NS_DOS: u8 = 2;
 /// NTFS fixup stride is always 512 bytes, independent of the device sector size.
 const FIXUP_STRIDE: usize = 512;
 const CHUNK: usize = 4 << 20;
+/// Free records are read along with their neighbours unless this many bytes of them are in
+/// a row: smaller gaps save little on an SSD and cost a hard disk more requests.
+const SKIP_GAP: u64 = 64 << 10;
 
 const FSCTL_GET_NTFS_VOLUME_DATA: u32 = ctl_code(9, 25, 0, 0);
 /// Bypass the cache: the MFT is read once, and cached reads cap throughput.
 /// Offsets, lengths and buffer addresses must then be sector aligned.
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+/// Lets reads from several threads overlap on one handle. Windows flushes the volume at the
+/// first read through each new handle, so a handle per worker would pay for that every time.
+const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const ERROR_IO_PENDING: i32 = 997;
+
+/// `OVERLAPPED` (minwinbase.h).
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: sys::HANDLE,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn ReadFile(
+        file: sys::HANDLE,
+        buffer: *mut c_void,
+        len: u32,
+        read: *mut u32,
+        overlapped: *mut Overlapped,
+    ) -> sys::BOOL;
+    fn GetOverlappedResult(
+        file: sys::HANDLE,
+        overlapped: *mut Overlapped,
+        transferred: *mut u32,
+        wait: sys::BOOL,
+    ) -> sys::BOOL;
+    fn CreateEventW(
+        attributes: *mut c_void,
+        manual_reset: sys::BOOL,
+        initial: sys::BOOL,
+        name: *const u16,
+    ) -> sys::HANDLE;
+}
 
 const fn ctl_code(device: u32, function: u32, method: u32, access: u32) -> u32 {
     (device << 16) | (access << 14) | (function << 2) | method
@@ -383,8 +430,11 @@ struct Parts<'a> {
     is_dir: bool,
     names: Vec<(Link<'a>, bool)>, // name, is_win32
     data: Option<(u64, u64)>,     // size, allocated
+    resident: bool,
     has_list: bool,
     reparse: bool,
+    reparse_tag: u32,
+    modified: u64,
 }
 
 impl<'a> Parts<'a> {
@@ -393,8 +443,12 @@ impl<'a> Parts<'a> {
         self.names.extend(ext.names);
         if self.data.is_none() {
             self.data = ext.data;
+            self.resident = ext.resident;
         }
         self.reparse |= ext.reparse;
+        if self.reparse_tag == 0 {
+            self.reparse_tag = ext.reparse_tag;
+        }
     }
 }
 
@@ -415,8 +469,11 @@ fn parse_parts(record: &[u8]) -> Result<Option<Parts<'_>>, String> {
         is_dir: flags & FLAG_DIR != 0,
         names: Vec::new(),
         data: None,
+        resident: false,
         has_list: false,
         reparse: false,
+        reparse_tag: 0,
+        modified: 0,
     };
     for a in AttrIter::new(record)? {
         let a = a?;
@@ -425,6 +482,11 @@ fn parse_parts(record: &[u8]) -> Result<Option<Parts<'_>>, String> {
                 let v = a.resident_value().ok_or("non-resident $FILE_NAME")?;
                 let nlen = *v.get(0x40).ok_or("short $FILE_NAME")? as usize;
                 let ns = *v.get(0x41).ok_or("short $FILE_NAME")?;
+                // A reparse tag that does not fit its own attribute's record is here too.
+                let flags = u32_at(v, 0x38).unwrap_or(0);
+                if flags & sys::FILE_ATTRIBUTE_REPARSE_POINT != 0 && p.reparse_tag == 0 {
+                    p.reparse_tag = u32_at(v, 0x3C).unwrap_or(0);
+                }
                 let raw = v
                     .get(0x42..0x42 + nlen * 2)
                     .ok_or("truncated $FILE_NAME name")?;
@@ -445,10 +507,19 @@ fn parse_parts(record: &[u8]) -> Result<Option<Parts<'_>>, String> {
                 } else {
                     let v = a.resident_value().ok_or("bad resident $DATA")?;
                     p.data = Some((v.len() as u64, 0));
+                    p.resident = true;
                 }
             }
+            ATTR_STANDARD_INFORMATION => {
+                p.modified = a.resident_value().and_then(|v| u64_at(v, 8)).unwrap_or(0);
+            }
             ATTR_ATTRIBUTE_LIST => p.has_list = true,
-            ATTR_REPARSE_POINT => p.reparse = true,
+            ATTR_REPARSE_POINT => {
+                p.reparse = true;
+                if let Some(tag) = a.resident_value().and_then(|v| u32_at(v, 0)) {
+                    p.reparse_tag = tag;
+                }
+            }
             _ => {}
         }
     }
@@ -476,6 +547,9 @@ fn finish_record(mut p: Parts<'_>, index: u64) -> Option<Record<'_>> {
         size,
         alloc,
         reparse: p.reparse,
+        reparse_tag: if p.reparse { p.reparse_tag } else { 0 },
+        modified: p.modified,
+        resident: p.resident && !p.is_dir,
         approx: p.has_list && !p.is_dir && p.data.is_none(),
         links: p.names.into_iter().map(|n| n.0).collect(),
     })
@@ -542,20 +616,60 @@ fn aligned_mut(v: &mut Vec<u8>, len: usize) -> &mut [u8] {
 }
 
 /// Positional read until `buf` is full or EOF; returns the bytes read.
-fn read_at(f: &File, mut off: u64, buf: &mut [u8]) -> io::Result<usize> {
+fn read_at(f: &File, off: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut got = 0;
     while got < buf.len() {
-        match f.seek_read(&mut buf[got..], off) {
+        let rest = &mut buf[got..];
+        let len = u32::try_from(rest.len()).unwrap_or(u32::MAX);
+        let at = rest.as_mut_ptr() as *mut c_void;
+        let read = overlapped(f, off + got as u64, |h, n, o| {
+            // SAFETY: `rest` is `len` writable bytes and stays borrowed until `overlapped`
+            // has seen the read complete; `h`, `n` and `o` are valid by its contract.
+            unsafe { ReadFile(h, at, len, n, o) }
+        });
+        match read {
             Ok(0) => break,
-            Ok(n) => {
-                got += n;
-                off += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Ok(n) => got += n as usize,
+            Err(e) if e.raw_os_error() == Some(sys::ERROR_HANDLE_EOF) => break,
             Err(e) => return Err(e),
         }
     }
     Ok(got)
+}
+
+/// Start one request at `off` and wait for it; returns the bytes it transferred. Any number
+/// of threads may do this on one handle opened with `FILE_FLAG_OVERLAPPED`.
+fn overlapped(
+    f: &File,
+    off: u64,
+    start: impl FnOnce(sys::HANDLE, *mut u32, *mut Overlapped) -> sys::BOOL,
+) -> io::Result<u32> {
+    let h = f.as_raw_handle() as sys::HANDLE;
+    // SAFETY: no security attributes and no name; the result is checked before use.
+    let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()) };
+    if event.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: a fresh event handle that nothing else owns.
+    let event = unsafe { OwnedHandle::from_raw_handle(event as _) };
+    let mut o = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: off as u32,
+        offset_high: (off >> 32) as u32,
+        event: event.as_raw_handle() as sys::HANDLE,
+    };
+    let mut n = 0u32;
+    if start(h, &mut n, &mut o) == 0 {
+        let e = io::Error::last_os_error();
+        if e.raw_os_error() != Some(ERROR_IO_PENDING) {
+            return Err(e);
+        }
+    }
+    // SAFETY: `o` is the structure the request was started with; waiting here means neither
+    // it nor the caller's buffer is let go while the kernel still writes to them.
+    sys::check(unsafe { GetOverlappedResult(h, &mut o, &mut n, 1) })?;
+    Ok(n)
 }
 
 /// Read `buf.len()` bytes at logical `offset` of a file described by `runs`.
@@ -587,21 +701,25 @@ fn read_mapped(
     Err(invalid("read beyond the mapped MFT runs"))
 }
 
-/// Runs and data size of `$MFT`'s unnamed `$DATA`, gathered from record 0 and,
-/// when `$ATTRIBUTE_LIST` is present, from the extension records it names.
+/// Runs and data size of an unnamed non-resident attribute of `$MFT` itself (`$DATA` or
+/// `$BITMAP`), gathered from record 0 and, when `$ATTRIBUTE_LIST` is present, from the
+/// extension records it names. `table` is where those lie; `None` while mapping `$DATA`,
+/// whose first extents hold the records describing the later ones.
 fn mft_extents(
     f: &File,
     rec0: &[u8],
+    ty: u32,
+    table: Option<&[(i64, u64)]>,
     bpc: u64,
     rec_size: u64,
 ) -> io::Result<(Vec<(i64, u64)>, u64)> {
-    // Unnamed $DATA extents keyed by start VCN; joined in VCN order at the end.
+    // The attribute's extents keyed by start VCN; joined in VCN order at the end.
     let mut extents: Vec<(u64, Vec<(i64, u64)>)> = Vec::new();
     let mut size = None;
     let mut list: Option<Vec<u8>> = None;
     for a in AttrIter::new(rec0).map_err(invalid)? {
         let a = a.map_err(invalid)?;
-        if a.ty == ATTR_DATA && a.name_len == 0 && a.non_resident {
+        if a.ty == ty && a.name_len == 0 && a.non_resident {
             if a.start_vcn() == 0 {
                 size = Some(a.data_size());
             }
@@ -616,12 +734,11 @@ fn mft_extents(
             });
         }
     }
-    let size = size.ok_or_else(|| invalid("$MFT has no non-resident $DATA"))?;
     if let Some(list) = list {
         let mut exts: Vec<(u64, u64)> = Vec::new(); // (start vcn, record index)
         let mut o = 0usize;
         while o + 0x1A <= list.len() {
-            let ty = u32_at(&list, o).unwrap_or(0);
+            let listed = u32_at(&list, o).unwrap_or(0);
             let len = u16_at(&list, o + 4).unwrap_or(0) as usize;
             if len < 0x1A || o + len > list.len() {
                 return Err(invalid("bad $ATTRIBUTE_LIST entry"));
@@ -629,7 +746,7 @@ fn mft_extents(
             let vcn = u64_at(&list, o + 8).unwrap_or(0);
             let fref = u64_at(&list, o + 0x10).unwrap_or(0) & 0x0000_FFFF_FFFF_FFFF;
             // fref 0 is record 0 itself, whose extents were collected above.
-            if ty == ATTR_DATA && list[o + 6] == 0 && vcn > 0 && fref != 0 {
+            if listed == ty && list[o + 6] == 0 && fref != 0 {
                 exts.push((vcn, fref));
             }
             o += len;
@@ -641,26 +758,31 @@ fn mft_extents(
                 continue;
             }
             // Extension records sit in already-known extents (low VCNs come first).
-            let known = join_extents(&mut extents.clone())?;
+            let known = match table {
+                Some(runs) => runs.to_vec(),
+                None => join_extents(&mut extents.clone())?,
+            };
             let mut rec = vec![0u8; rec_size as usize];
             read_mapped(f, &known, bpc, idx * rec_size, &mut rec)?;
             apply_fixup(&mut rec, FIXUP_STRIDE).map_err(invalid)?;
             let mut found = false;
             for a in AttrIter::new(&rec).map_err(invalid)? {
                 let a = a.map_err(invalid)?;
-                if a.ty == ATTR_DATA && a.name_len == 0 && a.non_resident && a.start_vcn() == vcn {
+                if a.ty == ty && a.name_len == 0 && a.non_resident && a.start_vcn() == vcn {
+                    if vcn == 0 {
+                        size = Some(a.data_size());
+                    }
                     extents.push((vcn, a.runlist().map_err(invalid)?));
                     found = true;
                     break;
                 }
             }
             if !found {
-                return Err(invalid(
-                    "$MFT extension record lacks the listed $DATA extent",
-                ));
+                return Err(invalid("$MFT extension record lacks the listed extent"));
             }
         }
     }
+    let size = size.ok_or_else(|| invalid("$MFT attribute is missing or resident"))?;
     Ok((join_extents(&mut extents)?, size))
 }
 
@@ -683,19 +805,23 @@ fn join_extents(extents: &mut [(u64, Vec<(i64, u64)>)]) -> io::Result<Vec<(i64, 
 
 /// Read a (small) non-resident attribute's value, e.g. `$MFT`'s `$ATTRIBUTE_LIST`.
 fn read_non_resident(f: &File, a: &Attr<'_>, bpc: u64) -> io::Result<Vec<u8>> {
-    const MAX: u64 = 16 << 20;
-    let size = a.data_size();
+    read_runs(f, &a.runlist().map_err(invalid)?, a.data_size(), bpc)
+}
+
+/// The first `size` bytes of a small stream stored in `runs`.
+fn read_runs(f: &File, runs: &[(i64, u64)], size: u64, bpc: u64) -> io::Result<Vec<u8>> {
+    /// A `$BITMAP` this long covers 2 billion records; no attribute list comes close.
+    const MAX: u64 = 256 << 20;
     if size > MAX {
-        return Err(invalid("implausibly large $MFT attribute list"));
+        return Err(invalid("implausibly large $MFT attribute"));
     }
-    let runs = a.runlist().map_err(invalid)?;
     let mapped: u64 = runs.iter().map(|&(_, c)| c * bpc).sum();
     let whole = size.next_multiple_of(bpc);
     if whole > mapped {
-        return Err(invalid("$MFT attribute list larger than its runs"));
+        return Err(invalid("$MFT attribute larger than its runs"));
     }
     let mut v = vec![0u8; whole as usize];
-    read_mapped(f, &runs, bpc, 0, &mut v)?;
+    read_mapped(f, runs, bpc, 0, &mut v)?;
     v.truncate(size as usize);
     Ok(v)
 }
@@ -831,18 +957,55 @@ fn read_jobs(runs: &[(i64, u64)], bpc: u64, data_size: u64, rec_size: u64) -> Ve
     jobs
 }
 
+/// Cut the stretches of free records out of `jobs`. `bitmap` is `$MFT`'s own: one bit per
+/// record, set while the record is in use. A table keeps its high-water size, so on a volume
+/// that has seen many files come and go a good part of it holds nothing.
+fn skip_free(jobs: &[(u64, usize)], bitmap: &[u8], rec_size: u64) -> Vec<(u64, usize)> {
+    let group = 8 * rec_size; // one bitmap byte
+    let used = |at: u64| bitmap.get((at / group) as usize).is_none_or(|b| *b != 0);
+    let mut out = Vec::with_capacity(jobs.len());
+    for &(start, len) in jobs {
+        let end = start + len as u64;
+        let mut span: Option<(u64, u64)> = None;
+        let mut at = start;
+        while at < end {
+            let next = ((at / group + 1) * group).min(end);
+            if used(at) {
+                span = match span {
+                    Some((a, b)) if at - b >= SKIP_GAP => {
+                        out.push((a, (b - a) as usize));
+                        Some((at, next))
+                    }
+                    Some((a, _)) => Some((a, next)),
+                    None => Some((at, next)),
+                };
+            }
+            at = next;
+        }
+        if let Some((a, b)) = span {
+            out.push((a, (b - a) as usize));
+        }
+    }
+    out
+}
+
 /// Read every in-use record of the volume's `$MFT`. Needs admin. Per-record
 /// parse errors are counted in the stats, I/O errors abort.
 pub fn scan_volume(letter: char, f: &mut dyn FnMut(MftEntry)) -> io::Result<MftStats> {
-    let (outs, stats) = fold_volume(letter, &|v: &mut Vec<MftEntry>, r| v.push(r.to_entry()))?;
+    let stop = AtomicBool::new(false);
+    let (outs, stats) = fold_volume(letter, &stop, &|v: &mut Vec<MftEntry>, r| {
+        v.push(r.to_entry())
+    })?;
     outs.into_iter().flatten().for_each(f);
     Ok(stats)
 }
 
 /// [`scan_volume`] without the detour through one list: every worker folds the records it
 /// parses into an accumulator of its own, and the accumulators come back unordered.
+/// Setting `stop` ends the read early with [`io::ErrorKind::Interrupted`].
 pub fn fold_volume<S: Default + Send>(
     letter: char,
+    stop: &AtomicBool,
     each: &(dyn Fn(&mut S, &Record<'_>) + Sync),
 ) -> io::Result<(Vec<S>, MftStats)> {
     if !letter.is_ascii_alphabetic() {
@@ -854,26 +1017,30 @@ pub fn fold_volume<S: Default + Send>(
     let start = Instant::now();
     let dev = format!(r"\\.\{}:", letter.to_ascii_uppercase());
     let dev = sys::wide_plain(OsStr::new(&dev));
-    let open = || sys::open_wide(&dev, sys::GENERIC_READ, FILE_FLAG_NO_BUFFERING);
-    let handle = open()?;
+    let file = File::from(sys::open_wide(
+        &dev,
+        sys::GENERIC_READ,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED,
+    )?);
 
     let mut vd = [0u64; 16]; // 128 bytes, 8-aligned, >= sizeof(NtfsVolumeData)
-    let mut ret = 0u32;
-    // SAFETY: handle is a valid volume handle; the out buffer is 128 writable bytes
-    // and the size passed matches it; no input buffer or overlapped is used.
-    let ok = unsafe {
-        sys::DeviceIoControl(
-            handle.as_raw_handle() as sys::HANDLE,
-            FSCTL_GET_NTFS_VOLUME_DATA,
-            std::ptr::null(),
-            0,
-            vd.as_mut_ptr() as *mut c_void,
-            std::mem::size_of_val(&vd) as u32,
-            &mut ret,
-            std::ptr::null_mut(),
-        )
-    };
-    sys::check(ok)?;
+    let (out, out_len) = (vd.as_mut_ptr(), std::mem::size_of_val(&vd) as u32);
+    let ret = overlapped(&file, 0, |h, n, o| {
+        // SAFETY: `h` is a valid volume handle; the out buffer is 128 writable bytes that
+        // outlive the request and the size passed matches it; there is no input buffer.
+        unsafe {
+            sys::DeviceIoControl(
+                h,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                std::ptr::null(),
+                0,
+                out as *mut c_void,
+                out_len,
+                n,
+                o as *mut _,
+            )
+        }
+    })?;
     if (ret as usize) < std::mem::size_of::<NtfsVolumeData>() {
         return Err(invalid("short NTFS_VOLUME_DATA_BUFFER"));
     }
@@ -890,7 +1057,6 @@ pub fn fold_volume<S: Default + Send>(
         return Err(invalid("negative MftStartLcn"));
     }
 
-    let file = File::from(handle);
     let mut rec0 = vec![0u8; rec_size as usize];
     let rec0_off = v.mft_start_lcn as u64 * bpc;
     read_exact_at(&file, rec0_off, &mut rec0).map_err(|e| {
@@ -900,25 +1066,24 @@ pub fn fold_volume<S: Default + Send>(
         )
     })?;
     apply_fixup(&mut rec0, FIXUP_STRIDE).map_err(|e| invalid(format!("$MFT record 0: {e}")))?;
-    let (runs, data_size) = mft_extents(&file, &rec0, bpc, rec_size)
+    let (runs, data_size) = mft_extents(&file, &rec0, ATTR_DATA, None, bpc, rec_size)
         .map_err(|e| io::Error::new(e.kind(), format!("mapping $MFT extents: {e}")))?;
 
     let rs = rec_size as usize;
-    let jobs = read_jobs(&runs, bpc, data_size, rec_size);
-    let next = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let failed: Mutex<Option<io::Error>> = Mutex::new(None);
-    // Each worker reads record-aligned chunks through its own handle (synchronous I/O
-    // on one handle is serialised) and parses them, so reads overlap.
-    let mut files = vec![file];
-    for _ in 1..parse_workers() {
-        files.push(File::from(open()?));
+    let mut jobs = read_jobs(&runs, bpc, data_size, rec_size);
+    // The bitmap only saves reading: without it the whole table is read.
+    let bitmap = mft_extents(&file, &rec0, ATTR_BITMAP, Some(&runs), bpc, rec_size)
+        .and_then(|(at, size)| read_runs(&file, &at, size, bpc));
+    if let Ok(bitmap) = bitmap {
+        jobs = skip_free(&jobs, &bitmap, rec_size);
     }
-    let (jobs, runs, next, stop, failed) = (&jobs, &runs, &next, &stop, &failed);
+    let next = AtomicUsize::new(0);
+    let failed: Mutex<Option<io::Error>> = Mutex::new(None);
+    // Each worker reads record-aligned chunks and parses them, so reads overlap.
+    let (file, jobs, runs, next, failed) = (&file, &jobs, &runs, &next, &failed);
     let done: Vec<Scanner<S>> = std::thread::scope(|s| {
-        let handles: Vec<_> = files
-            .into_iter()
-            .map(|file| {
+        let handles: Vec<_> = (0..parse_workers())
+            .map(|_| {
                 s.spawn(move || {
                     let mut sc = Scanner::default();
                     let mut store = Vec::new();
@@ -927,7 +1092,7 @@ pub fn fold_volume<S: Default + Send>(
                             break;
                         };
                         let buf = aligned_mut(&mut store, len);
-                        if let Err(e) = read_mapped(&file, runs, bpc, off, buf) {
+                        if let Err(e) = read_mapped(file, runs, bpc, off, buf) {
                             stop.store(true, Relaxed);
                             let e = io::Error::new(
                                 e.kind(),
@@ -956,6 +1121,9 @@ pub fn fold_volume<S: Default + Send>(
     });
     if let Some(e) = failed.lock().unwrap_or_else(|p| p.into_inner()).take() {
         return Err(e);
+    }
+    if stop.load(Relaxed) {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
     }
     let (outs, mut stats) = Scanner::finish(done, each);
     stats.elapsed = start.elapsed();
@@ -1376,6 +1544,119 @@ mod tests {
     }
 
     #[test]
+    fn free_records_are_skipped_and_used_ones_never() {
+        let rs = REC as u64;
+        let group = 8 * rs as usize;
+        let gap = (SKIP_GAP / (8 * rs)) as usize;
+        // used, a gap one group too short to cut, used, a gap to cut, used, free to the end
+        let mut bits = vec![1u8];
+        bits.extend(vec![0; gap - 1]);
+        bits.push(0x80);
+        bits.extend(vec![0; gap]);
+        bits.push(0xFF);
+        bits.extend(vec![0; 5]);
+        let len = bits.len() * group;
+        let second = (2 * gap + 1) * group;
+        assert_eq!(
+            skip_free(&[(0, len)], &bits, rs),
+            vec![(0, (gap + 1) * group), (second as u64, group)]
+        );
+        assert!(skip_free(&[(0, len)], &vec![0; bits.len()], rs).is_empty());
+        // Records the bitmap does not reach are read.
+        assert_eq!(skip_free(&[(0, len)], &[], rs), vec![(0, len)]);
+
+        // Whatever the layout, every used record is in exactly one read, in bounds.
+        let mut x = 7u64;
+        for _ in 0..200 {
+            let mut rnd = |n: u64| {
+                x = x
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (x >> 33) % n
+            };
+            let mut bits = Vec::new();
+            while bits.len() < 400 {
+                let (run, used) = (1 + rnd(90), rnd(2) == 0);
+                bits.extend((0..run).map(|_| if used { 1 << rnd(8) } else { 0u8 }));
+            }
+            let records = bits.len() as u64 * 8;
+            let cut = rnd(records) * rs; // jobs need not start on a bitmap byte
+            let jobs = [(0, cut as usize), (cut, (records * rs - cut) as usize)];
+            let mut reads = vec![0u8; records as usize];
+            for (at, len) in skip_free(&jobs, &bits, rs) {
+                assert!(at % rs == 0 && len % REC == 0 && len > 0);
+                for r in at / rs..(at + len as u64) / rs {
+                    reads[r as usize] += 1;
+                }
+            }
+            for (r, &n) in reads.iter().enumerate() {
+                let used = bits[r / 8] >> (r % 8) & 1 != 0;
+                assert!(n <= 1 && (n == 1 || !used), "record {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bitmap_is_found_through_an_extension_record() {
+        // 1 KiB clusters: records 0 and 1 in clusters 0-1, the bitmap in cluster 3.
+        let bpc = REC as u64;
+        let mut list = list_entry(ATTR_DATA, 0, 0);
+        list.extend(list_entry(ATTR_BITMAP, 0, 1));
+        let data = non_resident(ATTR_DATA, &[0x11, 2, 0, 0], 2 * bpc, 2 * bpc, None);
+        let rec0 = build(
+            FLAG_IN_USE,
+            1,
+            0,
+            &[resident(ATTR_ATTRIBUTE_LIST, &list), data],
+        );
+        let map = non_resident(ATTR_BITMAP, &[0x11, 1, 3, 0], bpc, 8, None);
+        let mut img = rec0.clone();
+        img.extend(build(FLAG_IN_USE, 1, 0, &[map]));
+        img.resize(4 * REC, 0);
+        img[3 * REC..3 * REC + 8].copy_from_slice(&[3, 0, 0, 0, 0, 0, 0, 9]);
+        let p = std::env::temp_dir().join(format!("dusage_mftbits_{}", std::process::id()));
+        std::fs::write(&p, &img).unwrap();
+        let f = File::open(&p).unwrap();
+        let mut r0 = rec0;
+        apply_fixup(&mut r0, 512).unwrap();
+        let (table, _) = mft_extents(&f, &r0, ATTR_DATA, None, bpc, bpc).unwrap();
+        let (at, size) = mft_extents(&f, &r0, ATTR_BITMAP, Some(&table), bpc, bpc).unwrap();
+        assert_eq!((at.as_slice(), size), ([(3i64, 1u64)].as_slice(), 8));
+        assert_eq!(
+            read_runs(&f, &at, size, bpc).unwrap(),
+            [3, 0, 0, 0, 0, 0, 0, 9]
+        );
+        drop(f);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn record_fields_for_a_tree() {
+        let mut std_info = vec![0u8; 48];
+        std_info[8..16].copy_from_slice(&0x01DC_0000_1234_5678u64.to_le_bytes());
+        let mut tag = 0xA000_0003u32.to_le_bytes().to_vec();
+        tag.extend([0; 4]);
+        let mut r = build(
+            FLAG_IN_USE,
+            1,
+            0,
+            &[
+                resident(ATTR_STANDARD_INFORMATION, &std_info),
+                file_name(5, "j", 1),
+                resident(ATTR_DATA, b"abc"),
+                resident(ATTR_REPARSE_POINT, &tag),
+            ],
+        );
+        apply_fixup(&mut r, 512).unwrap();
+        let rec = finish_record(parse_parts(&r).unwrap().unwrap(), 9).unwrap();
+        assert_eq!(
+            (rec.modified, rec.resident, rec.size, rec.alloc),
+            (0x01DC_0000_1234_5678, true, 3, 0)
+        );
+        assert_eq!((rec.reparse, rec.reparse_tag), (true, 0xA000_0003));
+    }
+
+    #[test]
     fn extension_records_merge_into_base() {
         let list = resident(ATTR_ATTRIBUTE_LIST, &[0; 32]);
         let base = build(FLAG_IN_USE, 4, 0, &[file_name(100, "a.bin", 1), list]);
@@ -1459,7 +1740,7 @@ mod tests {
         let f = File::open(&p).unwrap();
         let mut r0 = rec0.clone();
         apply_fixup(&mut r0, 512).unwrap();
-        let (runs, size) = mft_extents(&f, &r0, bpc, bpc).unwrap();
+        let (runs, size) = mft_extents(&f, &r0, ATTR_DATA, None, bpc, bpc).unwrap();
         assert_eq!(runs, vec![(0, 2), (5, 1)]);
         assert_eq!(size, 3 * bpc);
         let _ = std::fs::remove_dir_all(&dir);

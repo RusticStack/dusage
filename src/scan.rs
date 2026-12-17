@@ -434,7 +434,7 @@ fn run_mft(o: &ScanOptions) -> io::Result<Scanned> {
         enumerate::file_id_of(&abs)? as u64 & mft_tree::INDEX_MASK
     };
     let each = |p: &mut mft_tree::Part, r: &mft::Record| p.add(o, root_idx, r);
-    let (parts, _) = mft::fold_volume(letter, &each).map_err(|e| {
+    let (parts, _) = mft::fold_volume(letter, &Default::default(), &each).map_err(|e| {
         if enumerate::is_denied(&e) {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
