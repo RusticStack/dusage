@@ -837,9 +837,11 @@ records and their reuse counters the way a used drive does.
 | Sorted by record number (no administrator rights) | 31 s (27-32) | 15,300 | 9,000 |
 | The same, records loaded in bulk (administrator) | 25 s (25-27) | 800 | 8,700 |
 
-On an SSD, with a fresh image and six alternating runs, the sorted sweep takes 2.0 s (1.4-6.3)
-where name order took 6.3 s (3.0-13.2).
+The same image on an SSD, three alternating runs, administrator: 1.4 s (1.3-1.4) where name order
+took 2.8 s (2.7-3.1).
 
+- **One run did not fit.** The finished build took 24 s in one hard disk run and 98 s in another,
+  with the same reads and writes. The cause was not found.
 - **What is left is NTFS writing.** Most $MFT writes in the last row are forced by NTFS's limit on
   unwritten metadata, not by the lazy writer.
 - **Loading further ahead did not help.** A second thread loading while the sweep runs was no faster,

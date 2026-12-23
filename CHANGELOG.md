@@ -11,8 +11,8 @@
 
 ### Changed
 
-- **`fastdel` is about four times faster on a hard disk and three times faster on an SSD** when
-  the cache is cold (37,000 entries: 103 to 25 s, and 6.3 to 2.0 s; without administrator rights
+- **`fastdel` is about four times faster on a hard disk and twice as fast on an SSD** when
+  the cache is cold (37,000 entries: 103 to 25 s, and 2.8 to 1.4 s; without administrator rights
   about 31 s on the hard disk). It gathers files from many folders and deletes them in the order their records lie on the disk, not in
   name order. In an administrator shell it also has Windows load those records in bulk.
 
