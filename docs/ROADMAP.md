@@ -273,7 +273,7 @@ record and the caveats. Re-run the harness rather than trusting this list if the
    and 424. The dispositions are a tie, so the POSIX-first-with-classic-fallback order stays.
    Every row ended with zero errors in every category from item 6.
    Revised 2026-12-23 with a cold cache: order matters more than parallelism. Deleting in disk
-   order is about four times faster on a hard disk and three times on an SSD
+   order is about four times faster on a hard disk and twice as fast on an SSD
    (`docs/BENCHMARKS.md`, "Deleting in disk order").
 5. **Allocation fidelity. Answered.** `AllocationSize` follows compression (1,048,576 →
    196,608) and sparseness (→ 0) exactly and agrees with `GetCompressedFileSizeW` on both; it
