@@ -38,6 +38,7 @@ src/model.rs          cross-platform surface: Kind (file..block), Stat, Totals, 
 src/win/sys.rs        shared FFI decls + open()/wide_verbatim()/check()
 src/win/enumerate.rs  batched enumeration, readdir fallback, reparse/file_id/stream helpers
 src/win/delete.rs     handle-based delete, never follows reparse points
+src/win/prefetch.rs   loads file records in bulk ahead of a delete (admin, NTFS)
 src/win/usn.rs        USN journal + file-reference resolution
 src/win/mft.rs        raw MFT reader
 src/win/df.rs         GetDiskFreeSpaceExW + the volume list for `df`
@@ -221,6 +222,9 @@ pub fn path_bytes(p: &Path) -> &[u8];               // change-feed helpers
 pub fn os_from_bytes(b: &[u8]) -> OsString;
 
 pub mod delete { pub fn delete_entry(path: &Path) -> io::Result<()>;
+                 pub fn disk_order(id: u128) -> u128;   // sort key: where a file's record lies
+                 pub struct RecordLoader;               // for_path fails off Windows, without
+                                                        // admin rights and off NTFS
                  pub fn remove_tree(path: &Path) -> (u64, ErrorCounts); }
 
 pub mod df {
@@ -513,8 +517,13 @@ debugging.
 - **fastdel log.** `--log` is opened in append mode before any deletion; one line per
   candidate (`DELETED`/`FAILED`/`DRY`) and per root-cause failure (`SUBFAILED`, capped) is
   written whole as it happens, then a `SUMMARY`, so a crash mid-run keeps the log.
-- **fastdel throughput.** Files in a directory are deleted in `FILE_CHUNK` slices that are
-  separate work items, so one huge flat directory spreads over all workers.
+- **fastdel throughput.** `prune::Ctx::delete_all` alternates between two phases: list
+  directories until `SWEEP_FILES` files are gathered, then delete those files sorted by
+  `disk_order`. Workers claim `FILE_CHUNK` files at a time from one cursor, so they stay close
+  together on the disk and one huge flat directory spreads over all of them. A directory goes
+  when its last entry does. With a `RecordLoader`, directories are listed level by level and
+  both phases first load the records they are about to open, `LOAD_FILES` at a time; loading is
+  best effort and never decides what is deleted.
 
 ### search, find and their primitives (0.5.0)
 

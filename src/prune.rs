@@ -7,7 +7,7 @@
 
 use crate::guard;
 use crate::model::{ErrorCounts, ErrorKind};
-use crate::native::delete::delete_entry;
+use crate::native::delete::{delete_entry, disk_order, RecordLoader};
 use crate::native::enumerate::{self, DirReader};
 use crate::par_for_each;
 use std::cell::RefCell;
@@ -15,13 +15,20 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 const FIRST_FAILURES: usize = 20;
 const LOG_FAILURE_CAP: usize = 10_000;
-/// Files of one directory deleted per work item, so a huge flat directory spreads over workers.
-const FILE_CHUNK: usize = 512;
+/// Files a worker claims at a time in a sweep. Small, so that all workers stay close together
+/// on the volume, and a huge flat directory still spreads over them.
+const FILE_CHUNK: usize = 8;
+/// Files listed before they are swept: enough to sort many directories into one pass over the
+/// volume, few enough to hold in memory.
+const SWEEP_FILES: usize = 64 * 1024;
+/// Files whose records are loaded together before they are deleted. The records take at most
+/// 32 MiB of cache, so none is evicted before its file's turn.
+const LOAD_FILES: usize = 8192;
 const KINDS: [ErrorKind; 5] = [
     ErrorKind::AccessDenied,
     ErrorKind::SharingViolation,
@@ -51,6 +58,8 @@ pub struct Candidate {
     pub is_dir: bool,
     pub is_reparse: bool,
     pub modified: SystemTime,
+    /// The volume's own number for the entry, which is also where its record is stored.
+    pub file_id: u128,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -106,6 +115,7 @@ pub fn plan(o: &PruneOptions) -> io::Result<(Vec<Candidate>, usize)> {
                 is_dir: e.is_dir(),
                 is_reparse: e.is_reparse(),
                 modified,
+                file_id: e.file_id,
             });
         } else {
             kept += 1;
@@ -115,7 +125,7 @@ pub fn plan(o: &PruneOptions) -> io::Result<(Vec<Candidate>, usize)> {
     Ok((cands, kept))
 }
 
-/// A directory being deleted. `pending` = unfinished child dirs + 1 for its own listing.
+/// A directory being deleted. `pending` = unfinished children + 1 for its own listing.
 struct Node {
     path: PathBuf,
     cand: usize,
@@ -125,11 +135,50 @@ struct Node {
     parent: Option<Arc<Node>>,
 }
 
-enum Work {
-    Leaf(usize),
+impl Node {
+    fn new(path: PathBuf, cand: usize, parent: Option<Arc<Node>>) -> Arc<Node> {
+        Arc::new(Node {
+            path,
+            cand,
+            pending: AtomicUsize::new(1),
+            failed: AtomicU8::new(0),
+            parent,
+        })
+    }
+
+    /// Record the first root cause below this directory, which keeps it from being removed.
+    fn fail(&self, code: u8) {
+        let _ = self
+            .failed
+            .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// A directory to list, with its file id.
+type Dir = (u128, Arc<Node>);
+
+/// A file or link to unlink.
+struct Doomed {
+    file_id: u128,
+    path: PathBuf,
+    owner: Owner,
+}
+
+enum Owner {
+    /// The directory it sits in; holds one `pending` reference.
     Dir(Arc<Node>),
-    /// A slice of the files directly inside `Node`; holds one `pending` reference.
-    Files(Arc<Node>, Vec<PathBuf>),
+    /// It is a candidate itself.
+    Candidate(usize),
+}
+
+/// What one round of listing found.
+#[derive(Default)]
+struct Found {
+    files: Mutex<Vec<Doomed>>,
+    /// Files in `files`, readable without the lock.
+    count: AtomicUsize,
+    /// Directories left for the next round because this one was full.
+    later: Mutex<Vec<Dir>>,
 }
 
 #[derive(Default)]
@@ -144,6 +193,8 @@ struct State {
 struct Ctx<'a> {
     cands: &'a [Candidate],
     del: fn(&Path) -> io::Result<()>,
+    /// Files gathered before a sweep starts.
+    window: usize,
     deleted: AtomicU64,
     done: AtomicU64,
     failed: AtomicU64,
@@ -232,9 +283,7 @@ impl Ctx<'_> {
             match cur.parent.clone() {
                 Some(p) => {
                     if code != 0 {
-                        let _ =
-                            p.failed
-                                .compare_exchange(0, code, Ordering::AcqRel, Ordering::Acquire);
+                        p.fail(code);
                     }
                     cur = p;
                 }
@@ -243,69 +292,140 @@ impl Ctx<'_> {
         }
     }
 
-    fn work(&self, w: &Work, push: &dyn Fn(Work)) {
+    /// List one directory: its files go to `found`, its subdirectories back to the queue.
+    fn list(&self, dir: &Dir, found: &Found, push: &dyn Fn(Dir)) {
         thread_local!(static READER: RefCell<DirReader> = RefCell::new(DirReader::new()));
-        let node = match w {
-            Work::Leaf(i) => {
-                let code = self.remove(&self.cands[*i].path).err().unwrap_or(0);
-                return self.finish_candidate(*i, code);
-            }
-            Work::Dir(n) => n,
-            Work::Files(n, files) => {
-                for p in files {
-                    if let Err(c) = self.remove(p) {
-                        let _ =
-                            n.failed
-                                .compare_exchange(0, c, Ordering::AcqRel, Ordering::Acquire);
-                    }
-                }
-                return self.release(n);
-            }
-        };
+        if found.count.load(Ordering::Relaxed) >= self.window {
+            lock(&found.later).push(dir.clone());
+            return;
+        }
+        let node = &dir.1;
         let mut ents = Vec::new();
         let mut errs = ErrorCounts::default();
         if let Err(e) = READER.with(|r| r.borrow_mut().read(&node.path, &mut ents, &mut errs)) {
-            let c = self.fail(&e, &node.path);
-            let _ = node
-                .failed
-                .compare_exchange(0, c, Ordering::AcqRel, Ordering::Acquire);
+            node.fail(self.fail(&e, &node.path));
         }
         // A mount point is left in place, like a Windows junction: descending would
         // delete another filesystem's contents. Its rmdir then fails with EBUSY/ENOTEMPTY,
         // which is reported rather than hidden.
         let parent_dev = enumerate::dev_of(&node.path).unwrap_or(0);
+        // Every child holds a reference before any of them can be released.
+        node.pending.fetch_add(ents.len(), Ordering::AcqRel);
+        let mut dirs = Vec::new();
         let mut files = Vec::new();
         for e in &ents {
-            let p = node.path.join(&e.name);
+            let path = node.path.join(&e.name);
             if e.is_dir() && !e.is_reparse() && enumerate::same_filesystem(e, parent_dev) {
-                node.pending.fetch_add(1, Ordering::AcqRel);
-                push(Work::Dir(Arc::new(Node {
-                    path: p,
-                    cand: node.cand,
-                    pending: AtomicUsize::new(1),
-                    failed: AtomicU8::new(0),
-                    parent: Some(node.clone()),
-                })));
+                dirs.push((e.file_id, Node::new(path, node.cand, Some(node.clone()))));
             } else {
-                files.push(p);
+                files.push(Doomed {
+                    file_id: e.file_id,
+                    path,
+                    owner: Owner::Dir(node.clone()),
+                });
             }
         }
-        if files.len() <= FILE_CHUNK {
-            for p in &files {
-                if let Err(c) = self.remove(p) {
-                    let _ = node
-                        .failed
-                        .compare_exchange(0, c, Ordering::AcqRel, Ordering::Acquire);
-                }
-            }
-        } else {
-            for chunk in files.chunks(FILE_CHUNK) {
-                node.pending.fetch_add(1, Ordering::AcqRel);
-                push(Work::Files(node.clone(), chunk.to_vec()));
-            }
-        }
+        found.count.fetch_add(files.len(), Ordering::Relaxed);
+        lock(&found.files).append(&mut files);
+        dirs.sort_unstable_by_key(|d| disk_order(d.0));
+        dirs.into_iter().for_each(push);
         self.release(node);
     }
+
+    /// Unlink `files` in the order given, all workers advancing through it together.
+    fn sweep(&self, files: &[Doomed], threads: usize) {
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..threads.min(files.len().div_ceil(FILE_CHUNK)) {
+                s.spawn(|| {
+                    while let Some(rest) =
+                        files.get(next.fetch_add(FILE_CHUNK, Ordering::Relaxed)..)
+                    {
+                        if rest.is_empty() {
+                            break;
+                        }
+                        for f in rest.iter().take(FILE_CHUNK) {
+                            let code = self.remove(&f.path).err().unwrap_or(0);
+                            match &f.owner {
+                                Owner::Candidate(i) => self.finish_candidate(*i, code),
+                                Owner::Dir(node) => {
+                                    if code != 0 {
+                                        node.fail(code);
+                                    }
+                                    self.release(node);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// Alternate between listing directories and deleting what they held, until none is left.
+    ///
+    /// Reading and rewriting a file's record is what a delete costs on a hard disk, and the
+    /// records lie on the volume in file-id order. Listings come back in name order, so
+    /// deleting as they arrive seeks once per file; a sorted sweep reads and writes the
+    /// records next to each other. Where the records can be loaded in bulk, they are, and
+    /// the directories go level by level so that theirs can be too.
+    fn delete_all(&self, threads: usize) {
+        let mut dirs: Vec<Dir> = Vec::new();
+        let mut files: Vec<Doomed> = Vec::new();
+        for (i, c) in self.cands.iter().enumerate() {
+            if c.is_dir && !c.is_reparse {
+                dirs.push((c.file_id, Node::new(c.path.clone(), i, None)));
+            } else {
+                files.push(Doomed {
+                    file_id: c.file_id,
+                    path: c.path.clone(),
+                    owner: Owner::Candidate(i),
+                });
+            }
+        }
+        let loader = self
+            .cands
+            .iter()
+            .find(|c| !c.is_reparse)
+            .and_then(|c| RecordLoader::for_path(&c.path).ok());
+        while !dirs.is_empty() || !files.is_empty() {
+            let found = Found {
+                count: AtomicUsize::new(files.len()),
+                files: Mutex::new(std::mem::take(&mut files)),
+                later: Mutex::default(),
+            };
+            loop {
+                dirs.sort_unstable_by_key(|d| disk_order(d.0));
+                if let Some(l) = &loader {
+                    // Loading only saves time: what is not loaded is read when it is opened.
+                    let _ = l.load(dirs.iter().map(|d| d.0));
+                }
+                par_for_each(dirs, threads, |d, push| match loader {
+                    Some(_) => self.list(d, &found, &|sub| lock(&found.later).push(sub)),
+                    None => self.list(d, &found, push),
+                });
+                dirs = std::mem::take(&mut *lock(&found.later));
+                if dirs.is_empty() || found.count.load(Ordering::Relaxed) >= self.window {
+                    break;
+                }
+            }
+            let mut batch = found.files.into_inner().unwrap_or_else(|e| e.into_inner());
+            batch.sort_by_key(|f| disk_order(f.file_id));
+            match &loader {
+                None => self.sweep(&batch, threads),
+                Some(l) => {
+                    for part in batch.chunks(LOAD_FILES) {
+                        let _ = l.load(part.iter().map(|f| f.file_id));
+                        self.sweep(part, threads);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn run(
@@ -319,33 +439,17 @@ fn run(
     let ctx = Ctx {
         cands,
         del,
+        window: SWEEP_FILES,
         deleted: AtomicU64::new(0),
         done: AtomicU64::new(0),
         failed: AtomicU64::new(0),
         st: Mutex::new(State::default()),
         log,
     };
-    let work = cands
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            if c.is_dir && !c.is_reparse {
-                Work::Dir(Arc::new(Node {
-                    path: c.path.clone(),
-                    cand: i,
-                    pending: AtomicUsize::new(1),
-                    failed: AtomicU8::new(0),
-                    parent: None,
-                }))
-            } else {
-                Work::Leaf(i)
-            }
-        })
-        .collect();
     let (tx, rx) = mpsc::channel::<()>();
     std::thread::scope(|s| {
         s.spawn(|| {
-            par_for_each(work, threads.max(1), |w, push| ctx.work(w, push));
+            ctx.delete_all(threads.max(1));
             drop(tx);
         });
         // Reporter: this thread ticks until the workers finish, then the scope joins them.
@@ -475,6 +579,7 @@ mod tests {
         Ctx {
             cands: &[],
             del,
+            window: SWEEP_FILES,
             deleted: AtomicU64::new(0),
             done: AtomicU64::new(0),
             failed: AtomicU64::new(0),
@@ -592,6 +697,7 @@ mod tests {
             is_dir: true,
             is_reparse: false,
             modified: SystemTime::now(),
+            file_id: 0,
             path,
         }
     }
@@ -606,6 +712,63 @@ mod tests {
         assert_eq!(rep.candidates_done, 1);
         assert_eq!(rep.deleted_entries, n as u64 + 1);
         assert!(!victim.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    static ORDER: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    fn record_order(p: &Path) -> io::Result<()> {
+        ORDER.lock().unwrap().push(p.to_path_buf());
+        delete_entry(p)
+    }
+
+    /// Several directories, more files than one round may hold: each round goes through its
+    /// files in disk order, and nothing is left or counted twice.
+    #[test]
+    fn rounds_sweep_in_disk_order() {
+        let base = tmp("rounds");
+        let victim = base.join("victim");
+        let mut id = std::collections::HashMap::new();
+        for d in 0..6 {
+            fs::create_dir_all(victim.join(format!("d{d}/sub"))).unwrap();
+        }
+        // Names run against creation order, across directories.
+        for i in (0..90).rev() {
+            let sub = if i % 2 == 0 { "sub" } else { "." };
+            let p = victim.join(format!("d{}", i % 6)).join(sub);
+            fs::write(p.join(format!("f{i:02}")), b"x").unwrap();
+        }
+        let mut stack = vec![victim.clone()];
+        while let Some(d) = stack.pop() {
+            for e in fs::read_dir(&d).unwrap().flatten() {
+                if e.file_type().unwrap().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    let key = disk_order(enumerate::file_id_of(&e.path()).unwrap());
+                    id.insert(e.path(), key);
+                }
+            }
+        }
+        assert_eq!(id.len(), 90);
+        let cands = [cand(victim.clone())];
+        let ctx = Ctx {
+            cands: &cands,
+            window: 20,
+            ..ctx(record_order)
+        };
+        ctx.delete_all(1);
+        assert!(!victim.exists());
+        assert_eq!(ctx.done.into_inner(), 1);
+        assert_eq!(ctx.deleted.into_inner(), 90 + 1 + 12);
+        let keys: Vec<u128> = ORDER
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|p| id.get(p).copied())
+            .collect();
+        assert_eq!(keys.len(), 90);
+        let rounds = 1 + keys.windows(2).filter(|w| w[0] > w[1]).count();
+        assert!((2..=6).contains(&rounds), "{rounds} rounds: {keys:?}");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -667,6 +830,7 @@ mod tests {
             is_dir: false,
             is_reparse: false,
             modified: SystemTime::now(),
+            file_id: 0,
         };
         let cands = [mk("a"), mk("b")];
         let (rep, _) = run(&cands, 2, wait_for_a_logged, &|_, _| {}, Some(&f));

@@ -111,7 +111,7 @@ explanation. Numbers measured on this machine are in the last section.
 
 ### 7. fastdel: parallel removal inside large subtrees
 
-**Status: Done.** Files are deleted in 512-entry chunks as separate work items with per-directory pending counts, using handle-based `win::delete` (POSIX disposition with classic fallback, junctions unlinked). Speedup not measured.
+**Status: Done.** Files are deleted in chunks with per-directory pending counts, using handle-based `win::delete` (POSIX disposition with classic fallback, junctions unlinked). Since 2026-12-23 they are gathered across directories and deleted in disk order; see "Deleting in disk order" in `docs/BENCHMARKS.md`.
 
 - **Current.** Each top-level child is one work item (fastdel.rs lines 128-142), so one very large child is deleted by one thread.
 - **Design.** Walk once and push directories and files through `par_for_each`'s `push`. Give each directory an `AtomicUsize` counting outstanding children. The last child to finish removes the now-empty directory.
@@ -272,6 +272,9 @@ record and the caveats. Re-run the harness rather than trusting this list if the
    1225 ms (POSIX) or 1279 ms (classic); on 5k × 128 KiB files it is 189 ms against 431, 419
    and 424. The dispositions are a tie, so the POSIX-first-with-classic-fallback order stays.
    Every row ended with zero errors in every category from item 6.
+   Revised 2026-12-23 with a cold cache: order matters more than parallelism. Deleting in disk
+   order is about four times faster on a hard disk and three times on an SSD
+   (`docs/BENCHMARKS.md`, "Deleting in disk order").
 5. **Allocation fidelity. Answered.** `AllocationSize` follows compression (1,048,576 →
    196,608) and sparseness (→ 0) exactly and agrees with `GetCompressedFileSizeW` on both; it
    reports 8 bytes for a one-byte resident file where `GetCompressedFileSizeW` reports 1; and
@@ -322,6 +325,10 @@ record and the caveats. Re-run the harness rather than trusting this list if the
 - Done after 0.6.0: tree keeps one record per directory instead of one per entry and lists
   each directory a second time to print it (87 MiB to 4 MiB on a 1,001,000-entry tree on
   Windows; the `tree -s` comparison in `docs/BENCHMARKS.md` predates it).
+- Open: `fastdel` deletes by path, so a folder swapped for a junction between listing and
+  deleting could redirect a delete (the CVE-2022-21658 class, item 7). Gathering files before
+  deleting them widens that window from moments to one sweep. Opening each file relative to a
+  handle on its listed folder would close it.
 - Open after 0.6.0: the Windows `df` path is compiled but has never run on a Windows
   box, so its volume enumeration and its folder-mounted volumes are unverified.
 

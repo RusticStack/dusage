@@ -2,7 +2,19 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **`fastdel` could delete the wrong file on Windows.** A name ending in a dot or a space
+  (`old.`) was tidied to its neighbour (`old`) before the delete, so the neighbour went, even
+  when the age filter had kept it, and the run reported success. A file called `nul` or `con`
+  could not be deleted at all. Names now reach NTFS exactly as they were listed.
+
 ### Changed
+
+- **`fastdel` is about four times faster on a hard disk and three times faster on an SSD** when
+  the cache is cold (37,000 entries: 103 to 25 s, and 6.3 to 2.0 s; without administrator rights
+  about 31 s on the hard disk). It gathers files from many folders and deletes them in the order their records lie on the disk, not in
+  name order. In an administrator shell it also has Windows load those records in bulk.
 
 - **The first scan of an NVMe drive is about twice as fast on Windows.** `scan`, `big` and `du` now
   default to two workers per core up to 32 (was 8), and `fastdel` to one per core up to 16.
