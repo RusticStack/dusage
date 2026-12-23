@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub type HANDLE = *mut c_void;
 pub type BOOL = i32;
@@ -112,21 +112,49 @@ pub fn check(ok: BOOL) -> io::Result<()> {
 
 /// NUL-terminated UTF-16 path in verbatim form (`\\?\C:\...`, `\\?\UNC\srv\share\...`)
 /// so paths beyond MAX_PATH work. Relative paths are made absolute first.
+///
+/// Names are taken exactly as given. `std::path::absolute` is Win32's `GetFullPathNameW`,
+/// which drops a trailing dot or space and turns `nul` or `con` into a device: a name that
+/// came from a directory listing would then open, and delete, something else. Only the part
+/// before the names goes through it.
 pub fn wide_verbatim(p: &Path) -> io::Result<Vec<u16>> {
-    let abs = std::path::absolute(p)?;
-    let s = abs.as_os_str();
-    let w: Vec<u16> = s.encode_wide().collect();
+    let raw = p.as_os_str().encode_wide().collect::<Vec<u16>>();
+    let is = |w: &[u16], pre: &str| w.starts_with(&pre.encode_utf16().collect::<Vec<_>>());
+    if is(&raw, r"\\?\") || is(&raw, r"\\.\") {
+        return Ok(raw.into_iter().chain(std::iter::once(0)).collect());
+    }
+    let mut names: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut base = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => base.push(c),
+            Component::CurDir => {}
+            Component::ParentDir if names.pop().is_none() => base.push(c),
+            Component::ParentDir => {}
+            Component::Normal(n) => names.push(n),
+        }
+    }
+    if base.as_os_str().is_empty() {
+        base.push(".");
+    }
+    let w: Vec<u16> = std::path::absolute(&base)?
+        .as_os_str()
+        .encode_wide()
+        .collect();
     let bs = b'\\' as u16;
-    let mut out: Vec<u16> = Vec::with_capacity(w.len() + 9);
-    let starts = |pre: &str| w.starts_with(&pre.encode_utf16().collect::<Vec<_>>());
-    if starts(r"\\?\") || starts(r"\\.\") {
-        out.extend_from_slice(&w);
-    } else if w.len() >= 2 && w[0] == bs && w[1] == bs {
+    let mut out: Vec<u16> = Vec::with_capacity(w.len() + raw.len() + 9);
+    if w.starts_with(&[bs, bs]) {
         out.extend(r"\\?\UNC".encode_utf16());
         out.extend_from_slice(&w[1..]);
     } else {
         out.extend(r"\\?\".encode_utf16());
         out.extend_from_slice(&w);
+    }
+    for n in names {
+        if out.last() != Some(&bs) {
+            out.push(bs);
+        }
+        out.extend(n.encode_wide());
     }
     out.push(0);
     Ok(out)
@@ -180,5 +208,28 @@ mod tests {
         assert_eq!(s(r"\\srv\share\x"), r"\\?\UNC\srv\share\x");
         assert_eq!(s(r"\\?\C:\a"), r"\\?\C:\a");
         assert_eq!(s(r"C:\a\..\b"), r"\\?\C:\b");
+        assert_eq!(s(r"C:\a\.\b"), r"\\?\C:\a\b");
+        assert_eq!(s(r"C:\.."), r"\\?\C:\");
+        assert_eq!(s(r"C:\"), r"\\?\C:\");
+        assert_eq!(s("C:/a/b"), r"\\?\C:\a\b");
+        let cwd = std::env::current_dir().unwrap();
+        let verbatim = |p: &Path| format!(r"\\?\{}", p.display());
+        assert_eq!(s("a"), verbatim(&cwd.join("a")));
+        assert_eq!(s(r".\a"), verbatim(&cwd.join("a")));
+        assert_eq!(s(r"..\a"), verbatim(&cwd.parent().unwrap().join("a")));
+        assert_eq!(s("."), verbatim(&cwd));
+    }
+
+    /// Win32 would open a device for the first two and a different file for the others.
+    #[test]
+    fn verbatim_keeps_names_exact() {
+        for n in ["nul", "con", "x.", "x ", "..."] {
+            assert_eq!(s(&format!(r"C:\a\{n}")), format!(r"\\?\C:\a\{n}"));
+            assert_eq!(s(&format!(r"C:\a\{n}\b")), format!(r"\\?\C:\a\{n}\b"));
+            assert_eq!(
+                s(&format!(r"\\srv\share\{n}")),
+                format!(r"\\?\UNC\srv\share\{n}")
+            );
+        }
     }
 }

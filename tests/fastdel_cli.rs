@@ -400,3 +400,28 @@ fn version_flag_prints_package_version() {
         format!("fastdel {}", env!("CARGO_PKG_VERSION"))
     );
 }
+
+/// Win32 drops a trailing dot or space from a name and reads `nul` as a device. A delete that
+/// goes through that tidying misses the file it listed, or removes the neighbour it did not.
+#[cfg(windows)]
+#[test]
+fn names_win32_would_rewrite_are_deleted_exactly() {
+    let root = fixture("exact");
+    let exact = |n: &str| PathBuf::from(format!(r"\\?\{}\{n}", root.display()));
+    for n in ["old", "old.", "old ", "nul"] {
+        fs::write(exact(n), n).unwrap();
+    }
+    fs::create_dir(exact("dir.")).unwrap();
+    fs::write(exact(r"dir.\con"), b"x").unwrap();
+    for n in ["old.", "old ", "nul", "dir."] {
+        make_old(&exact(n));
+    }
+    let o = fastdel(&[s(&root), "--age", "7d"]);
+    assert_eq!(code(&o), 0, "{}", stderr(&o));
+    let left: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["old"], "only the new file is kept");
+    let _ = fs::remove_dir_all(&root);
+}

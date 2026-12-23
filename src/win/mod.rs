@@ -5,6 +5,7 @@ pub mod delete;
 pub mod df;
 pub mod enumerate;
 pub mod mft;
+pub mod prefetch;
 pub mod sys;
 pub mod usn;
 pub mod watch;

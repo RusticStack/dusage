@@ -17,7 +17,7 @@ src/model.rs          shared types: Totals, TopEntry, BigFile, ErrorKind/ErrorCo
 src/report.rs         text / JSON rendering of ScanResult, SearchReport, path listings
 src/scan.rs           scan engine (readdir / batched / mft backends) and watch
 src/scan/mft_tree.rs  $MFT records to per-top totals, resolved upwards by record number
-src/prune.rs          prune engine: plan + execute, streaming --log, chunked deletes
+src/prune.rs          prune engine: plan + execute, streaming --log, deletes in disk order
 src/preset.rs         prune presets (built in + presets.conf)
 src/search.rs         search/find engine: tree walk, filters, streaming line scanner
 src/pattern.rs        literal vs regex dispatch, case and word rules
@@ -30,6 +30,7 @@ src/encoding_tables.rs  generated: WHATWG labels and single-byte tables (scripts
 src/win/sys.rs        shared FFI decls and helpers
 src/win/enumerate.rs  batched directory enumeration, readdir fallback, reparse/stream helpers
 src/win/delete.rs     handle-based delete that never follows reparse points
+src/win/prefetch.rs   loads file records in bulk ahead of a delete (admin, NTFS)
 src/win/usn.rs        USN journal query/read/enumerate, path by file reference
 src/win/mft.rs        raw $MFT reader (admin)
 src/win/watch.rs      --watch change feed over the USN journal
@@ -55,7 +56,7 @@ The three platform modules expose the same small surface, which is all `scan.rs`
 enumerate::{Entry, DirReader::read(dir, out, errs), read_plain, is_skipped,
             refuse_reparse_root, file_id_of, named_stream_bytes, dev_of,
             other_filesystem, same_filesystem, is_unsupported, is_denied}
-delete::delete_entry
+delete::{delete_entry, disk_order, RecordLoader}
 watch::{resolve_root, ChangeSource::open(root), ChangeSource::open_err(root),
             ChangeSource::poll(interval) -> Vec<PathBuf>}
 ```
@@ -141,6 +142,20 @@ enqueued via `push`. It stops when the queue is empty and nothing is active.
   disk. So `native::WALK_WORKERS` is 32 (`scan`, `big`, `du`, `tree`),
   `DELETE_WORKERS` 16 (NTFS serialises the updates) and `MAX_WORKERS` 8 (`search`, `find`).
   Never tune these on a warm cache alone.
+- A delete costs one read and one write of the file's 1 KiB $MFT record, four to a 4 KiB page.
+  In name order each page is read and rewritten several times; in record order, once.
+- An NTFS file id is a record number with a reuse counter in its top 16 bits. Mask the counter
+  before sorting (`delete::disk_order`). A freshly formatted test volume hides the mistake,
+  because every counter there is 1.
+- `FSCTL_FILE_PREFETCH` (type 1) loads the records of up to 768 files per call into the cache
+  that opens use. It needs a volume handle, so administrator rights. Reading the volume directly
+  does not warm that cache.
+- Most $MFT writes of a mass delete are forced by NTFS's limit on unwritten metadata
+  (`LogFileFullExceptions` in `FSCTL_FILESYSTEM_GET_STATISTICS`). One delete worker takes twice as
+  long as 16; 4 and 16 are close.
+- A file cannot be deleted through a handle opened by file id.
+- `std::path::absolute` drops trailing dots and spaces and turns `nul` into a device. Append
+  listed names to a verbatim path instead (`sys::wide_verbatim`).
 - Reading a large file does not evict directory metadata: only the elevated standby-list
   purge makes a walk cold.
 - Opening a directory (filter drivers included) is 75-80% of a warm walk. Opening by file id

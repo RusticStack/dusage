@@ -137,7 +137,7 @@ const CHUNK: usize = 4 << 20;
 /// a row: smaller gaps save little on an SSD and cost a hard disk more requests.
 const SKIP_GAP: u64 = 64 << 10;
 
-const FSCTL_GET_NTFS_VOLUME_DATA: u32 = ctl_code(9, 25, 0, 0);
+pub(super) const FSCTL_GET_NTFS_VOLUME_DATA: u32 = ctl_code(9, 25, 0, 0);
 /// Bypass the cache: the MFT is read once, and cached reads cap throughput.
 /// Offsets, lengths and buffer addresses must then be sector aligned.
 const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
@@ -186,15 +186,15 @@ const fn ctl_code(device: u32, function: u32, method: u32, access: u32) -> u32 {
 /// `NTFS_VOLUME_DATA_BUFFER` (winioctl.h); the extended tail is not needed.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NtfsVolumeData {
-    volume_serial_number: i64,
+pub(super) struct NtfsVolumeData {
+    pub(super) volume_serial_number: i64,
     number_sectors: i64,
     total_clusters: i64,
     free_clusters: i64,
     total_reserved: i64,
     bytes_per_sector: u32,
     bytes_per_cluster: u32,
-    bytes_per_file_record_segment: u32,
+    pub(super) bytes_per_file_record_segment: u32,
     clusters_per_file_record_segment: u32,
     mft_valid_data_length: i64,
     mft_start_lcn: i64,

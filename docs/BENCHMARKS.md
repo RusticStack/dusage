@@ -823,6 +823,32 @@ Same desktop, interleaved runs, medians (two runs each on the hard disk, so a ra
   walk dirties a record per directory and the drive is still writing them back: 6-8 s became up to
   23 s. Do not time `--mft` straight after a walk.
 
+### Deleting in disk order (2026-12-23)
+
+`fastdel` on 34,200 files in 2,790 folders shaped like Rust build output, median and range of
+three runs. Each run starts from the same disk image, freshly mounted, so the cache is cold. The
+image was aged first: four rounds of creating files and deleting 60% of them, which scatters the
+records and their reuse counters the way a used drive does.
+
+| Hard disk | Time | Reads | Writes |
+|---|---:|---:|---:|
+| Before: name order | 103 s (99-104) | 15,300 | 30,000 |
+| Sorted by whole file id | 42 s (38-44) | 15,300 | 17,000 |
+| Sorted by record number (no administrator rights) | 31 s (27-32) | 15,300 | 9,000 |
+| The same, records loaded in bulk (administrator) | 25 s (25-27) | 800 | 8,700 |
+
+On an SSD, with a fresh image and six alternating runs, the sorted sweep takes 2.0 s (1.4-6.3)
+where name order took 6.3 s (3.0-13.2).
+
+- **What is left is NTFS writing.** Most $MFT writes in the last row are forced by NTFS's limit on
+  unwritten metadata, not by the lazy writer.
+- **Loading further ahead did not help.** A second thread loading while the sweep runs was no faster,
+  and neither was loading 65,536 files at once, after which one run still read every record again.
+- **More workers do not help either.** 32 and 64 are within the noise of 16; one takes twice as long.
+- **The hard disk rows run on a virtual disk file.** It passes writes on differently from a plain
+  volume, so expect the ratios to hold better than the seconds. A comparison in ordinary folders on
+  the same disk was too noisy to use.
+
 ### Caveats for this section
 
 - **The antivirus is part of the measurement.** The first pass over the freshly built 1M tree

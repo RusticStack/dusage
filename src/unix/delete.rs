@@ -8,6 +8,24 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Sort key that puts files in the order their inodes lie on the volume.
+pub fn disk_order(id: u128) -> u128 {
+    id
+}
+
+/// Loading file records in bulk exists only on Windows; here a sweep reads them as it goes.
+pub enum RecordLoader {}
+
+impl RecordLoader {
+    pub fn for_path(_: &Path) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn load(&self, _: impl Iterator<Item = u128>) -> io::Result<()> {
+        match *self {}
+    }
+}
+
 /// Remove one entry without following it.
 pub fn delete_entry(path: &Path) -> io::Result<()> {
     // `symlink_metadata` is `lstat`, so a symlink to a directory is removed as a link.

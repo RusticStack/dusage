@@ -21,6 +21,24 @@ fn c_path(p: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
 }
 
+/// Sort key that puts files in the order their inodes lie on the volume.
+pub fn disk_order(id: u128) -> u128 {
+    id
+}
+
+/// Loading file records in bulk exists only on Windows; here a sweep reads them as it goes.
+pub enum RecordLoader {}
+
+impl RecordLoader {
+    pub fn for_path(_: &Path) -> io::Result<Self> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn load(&self, _: impl Iterator<Item = u128>) -> io::Result<()> {
+        match *self {}
+    }
+}
+
 /// Remove one entry without following it.
 pub fn delete_entry(path: &Path) -> io::Result<()> {
     let c = c_path(path)?;

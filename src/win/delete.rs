@@ -1,6 +1,7 @@
 //! Handle-based deletion that never follows reparse points. Owned by wave-1 lane `delete`.
 
 use super::enumerate::DirReader;
+pub use super::prefetch::RecordLoader;
 use super::sys::{
     self, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_DISPOSITION_INFO_CLASS, FILE_DISPOSITION_INFO_EX_CLASS, FILE_FLAG_BACKUP_SEMANTICS,
@@ -12,6 +13,19 @@ use std::io;
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+
+/// Sort key that puts files in the order their records lie on the volume.
+///
+/// An NTFS id is a record number with a reuse counter in its top 16 bits. The counter differs
+/// between files on a volume that has seen deletes, so sorting by the whole id would scatter
+/// them. ReFS ids use all 128 bits and have no such counter.
+pub fn disk_order(id: u128) -> u128 {
+    if id >> 64 == 0 {
+        id & 0xFFFF_FFFF_FFFF
+    } else {
+        id
+    }
+}
 
 /// FILE_INFO_BY_HANDLE_CLASS::FileBasicInfo.
 const FILE_BASIC_INFO_CLASS: i32 = 0;
