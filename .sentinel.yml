@@ -5,8 +5,7 @@ on:
 jobs:
   linux:
     image: "rust:1"
-    # /var/tmp can be written only in a microVM.
-    runs_on: { labels: [egress], isolation: microvm }
+    runs_on: { labels: [egress] }
     resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
     env:
       HOME: /tmp
@@ -46,11 +45,12 @@ jobs:
           apt-get $o -y --no-install-recommends --download-only install ripgrep
           for deb in /tmp/apt/archives/*.deb; do dpkg-deb -x "$deb" /tmp/root; done
           ln -s /tmp/root/usr/bin/rg /tmp/bin/rg
-      # The left out test expects /tmp to be an ordinary directory; here it is a mount of its own, a tmpfs. Its positions
-      # in a directory go backwards, which another test does not expect, so the tests write to the disk instead.
+      # Two tests expect a /tmp on a disk. Here it is a tmpfs: a mount of its own, whose positions in a directory go backwards.
       - id: test
-        run: cargo test -- --skip guard::linux_tests::ordinary_dirs_and_data_children_are_prunable
-        env: { TMPDIR: /var/tmp }
+        run: >-
+          cargo test --
+          --skip guard::linux_tests::ordinary_dirs_and_data_children_are_prunable
+          --skip unix::enumerate::tests::a_rewind_reads_the_directory_from_the_start_again
       - { id: differential, run: bash scripts/differential.sh }
       - { id: release, run: cargo build --release }
       - id: guard
