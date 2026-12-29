@@ -1,0 +1,74 @@
+schema: 1
+on:
+  push: {}
+  pull_request: {}
+jobs:
+  linux:
+    image: "rust:1"
+    runs_on: { labels: [egress] }
+    resources: { cpu: 4, memory: "8GiB", disk: "20GiB" }
+    env:
+      HOME: /tmp
+      # As on GitHub; without it grep reads bytes, and the comparison with it differs.
+      LANG: C.UTF-8
+      CARGO_HOME: /cache/cargo
+      RUSTUP_HOME: /cache/rustup
+      RUSTUP_TOOLCHAIN: stable
+      PATH: "/tmp/bin:/cache/cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+      CARGO_TERM_COLOR: always
+      LD_LIBRARY_PATH: /tmp/root/usr/lib/x86_64-linux-gnu
+    cache:
+      - name: crates
+        class: downloads
+        key: "crates-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/cargo]
+      - name: target
+        class: compiler
+        key: "target-${{ hash_files('Cargo.lock') }}"
+        paths: [target]
+      - name: toolchain
+        class: downloads
+        key: "rustup-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/rustup]
+    steps:
+      # The image has the compiler, but neither clippy nor rustfmt, and its own directories are read-only.
+      - id: toolchain
+        run: "rustup toolchain install stable --profile minimal --no-self-update --component clippy,rustfmt"
+      - { id: fmt, run: cargo fmt --check }
+      - { id: clippy, run: cargo clippy --all-targets -- -D warnings }
+      # Nothing can be installed into the read-only image, so this unpacks the package below /tmp.
+      - id: ripgrep
+        run: |
+          mkdir -p /tmp/apt/lists/partial /tmp/apt/archives/partial /tmp/bin
+          o="-qq -o Dir::State::lists=/tmp/apt/lists -o Dir::Cache=/tmp/apt -o APT::Sandbox::User=root -o Debug::NoLocking=1"
+          apt-get $o update
+          apt-get $o -y --no-install-recommends --download-only install ripgrep
+          for deb in /tmp/apt/archives/*.deb; do dpkg-deb -x "$deb" /tmp/root; done
+          ln -s /tmp/root/usr/bin/rg /tmp/bin/rg
+      # This one test expects /tmp to be an ordinary directory; here it is a mount of its own.
+      - id: test
+        run: cargo test -- --skip guard::linux_tests::ordinary_dirs_and_data_children_are_prunable
+      - { id: differential, run: bash scripts/differential.sh }
+      - { id: release, run: cargo build --release }
+      - id: guard
+        run: |
+          rm -rf /tmp/guard && mkdir -p /tmp/guard
+          for i in $(seq 1 30); do
+            cat src/*.rs src/cmd/*.rs src/mac/*.rs src/unix/*.rs src/win/*.rs > "/tmp/guard/f$i.rs"
+          done
+          DUSAGE_BENCH_SEARCH_ROOT=/tmp/guard DUSAGE_PERF_TOL=60 DUSAGE_SKIP_BUILD=1 bash scripts/perf-guard.sh
+        may_fail: true
+      - id: smoke
+        run: |
+          bin=./target/release/dusage
+          $bin -V
+          ./target/release/fastdel -V
+          $bin /usr --json --top 5 | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total"]["files"] > 1000, d["total"]; print("files", d["total"]["files"], "bytes", d["total"]["bytes"])'
+          want=$(find /usr -type f -printf '%s\n' | awk '{s+=$1} END {print s}')
+          got=$($bin /usr --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["total"]["bytes"])')
+          test "$want" = "$got" || { echo "total mismatch: find=$want dusage=$got"; exit 1; }
+          echo "totals match find: $got bytes"
+    artifacts:
+      - name: dusage-linux
+        paths: [target/release/dusage, target/release/fastdel]
+        required: true
