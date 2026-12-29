@@ -51,6 +51,10 @@ jobs:
           cargo test --
           --skip guard::linux_tests::ordinary_dirs_and_data_children_are_prunable
           --skip unix::enumerate::tests::a_rewind_reads_the_directory_from_the_start_again
+      # The second of the two, where a directory's positions grow: on the disk.
+      - id: test-on-disk
+        run: cargo test --lib -- --exact unix::enumerate::tests::a_rewind_reads_the_directory_from_the_start_again
+        env: { TMPDIR: /workspace/target }
       - { id: differential, run: bash scripts/differential.sh }
       - { id: release, run: cargo build --release }
       - id: guard
