@@ -75,8 +75,8 @@ enqueued via `push`. It stops when the queue is empty and nothing is active.
 - Test: `cargo test` (tests needing admin skip themselves, and so do the link cases
   without Developer Mode or an elevated shell)
 - Build: `cargo build --release`
-- CI: the same four steps on `windows-latest`, `macos-15-intel` and `macos-15` (arm64) in
-  `.github/workflows/ci.yml`, and on Linux in `.sentinel.yml`, plus a Linux smoke test that compares a `/usr` scan with
+- CI: the same four steps on `macos-15-intel` and `macos-15` (arm64) in
+  `.github/workflows/ci.yml`, and on Windows and Linux in `.sentinel.yml`, plus a Linux smoke test that compares a `/usr` scan with
   `find -printf '%s'`. Run them locally before finishing.
 - Install to PATH: `cargo install --path .` → `%CARGO_HOME%\bin` / `~/.cargo/bin`
 - Cross-check the other platform without a toolchain VM:

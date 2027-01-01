@@ -8,30 +8,6 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
-      - name: Format
-        run: cargo fmt --check
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test
-        run: cargo test
-      - name: Build release
-        run: cargo build --release
-      - name: Upload binaries
-        uses: actions/upload-artifact@v4
-        with:
-          name: dusage-windows
-          path: |
-            target/release/dusage.exe
-            target/release/fastdel.exe
-          if-no-files-found: error
-
   # Intel macOS. The label is the Intel-specific image, so this leg runs on x86_64, which is
   # also the target the crate is cross-checked against from Linux. The label is
   # x86_64-specific and time-limited: GitHub is retiring its x86_64 macOS runners, and MRI-14
