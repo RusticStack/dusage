@@ -79,3 +79,27 @@ jobs:
       - name: dusage-linux
         paths: [target/release/dusage, target/release/fastdel]
         required: true
+  windows:
+    runs_on: { os: windows, labels: [egress] }
+    resources: { cpu: 4, memory: "8GiB", disk: "30GiB" }
+    timeout: 1h
+    env:
+      CARGO_HOME: C:/cache/cargo
+      RUSTUP_TOOLCHAIN: "stable"
+      CARGO_TERM_COLOR: always
+    cache:
+      - name: crates-windows
+        class: downloads
+        key: "crates-windows-${{ hash_files('Cargo.lock') }}"
+        paths: [/cache/cargo]
+    steps:
+      - id: toolchain
+        run: "rustup toolchain install stable --profile minimal --no-self-update --component clippy,rustfmt"
+      - { id: fmt, run: cargo fmt --check }
+      - { id: clippy, run: cargo clippy --all-targets -- -D warnings }
+      - { id: test, run: cargo test }
+      - { id: release, run: cargo build --release }
+    artifacts:
+      - name: dusage-windows
+        paths: [target/release/dusage.exe, target/release/fastdel.exe]
+        required: true
